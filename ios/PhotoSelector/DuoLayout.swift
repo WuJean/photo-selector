@@ -57,22 +57,25 @@ struct DuoWorkspace<Primary: View, Secondary: View>: View {
     var body: some View {
         GeometryReader { proxy in
             #if compiler(>=6.4)
-            if #available(iOS 27.1, *) {
-                let axes: Axis.Set = proxy.duoPanes?.sideBySide == false ? .vertical : .horizontal
+            // Without a physical division, the split arrangement can collapse
+            // the secondary view on a fully open portrait display. These tools
+            // must remain reachable, so use two explicit columns in that case.
+            if #available(iOS 27.1, *), let panes = proxy.duoPanes {
+                let axes: Axis.Set = panes.sideBySide ? .horizontal : .vertical
                 ArrangementView {
                     primary.splitArrangementLayoutSize(minWidth: 200, idealWidth: 480, minHeight: 138, idealHeight: 400)
                 } secondary: {
                     secondary.splitArrangementLayoutSize(minWidth: 230, idealWidth: panelWidth, minHeight: 138, idealHeight: 310)
                 }
                 .arrangementViewStyle(.split.axes(axes))
-            } else { legacy(width: proxy.size.width) }
+            } else { columns(width: proxy.size.width) }
             #else
-            legacy(width: proxy.size.width)
+            columns(width: proxy.size.width)
             #endif
         }
     }
 
-    private func legacy(width: CGFloat) -> some View {
+    private func columns(width: CGFloat) -> some View {
         HStack(spacing: 10) {
             primary.frame(maxWidth: .infinity)
             secondary.frame(width: min(width * 0.48, panelWidth))

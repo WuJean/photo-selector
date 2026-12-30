@@ -374,6 +374,12 @@ final class FlowTests: XCTestCase {
         app.buttons["智能拼图"].tap()
         let randomize = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "随机")).firstMatch
         XCTAssertTrue(randomize.waitForExistence(timeout: 5), "拼图主操作应提供快速随机组合")
+        let workspace = app.descendants(matching: .any)["collage-workspace-canvas"].firstMatch
+        if workspace.exists {
+            let tools = app.descendants(matching: .any)["collage-workspace-tools"].firstMatch
+            XCTAssertTrue(tools.exists)
+            XCTAssertFalse(workspace.frame.intersects(tools.frame))
+        }
         randomize.tap()
         XCTAssertTrue(app.staticTexts["已按当前范围随机组合"].waitForExistence(timeout: 5), "随机组合应当填入当前作品集范围内的照片")
         let save = app.buttons["保存"]
