@@ -123,14 +123,13 @@ final class FlowTests: XCTestCase {
         app.descendants(matching: .any)["photo-card-fixture-0"].firstMatch.tap()
         for degrees in [0, 100, 180, 0] {
             pose(hinge, CGFloat(degrees), "选片-\(degrees)")
-            XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片0.jpg")
-            for label in ["保留", "待定", "不要", "关闭", "撤销"] {
+            XCTAssertEqual(app.descendants(matching: .any)["current-photo"].firstMatch.label, "测试照片0.jpg")
+            for label in ["保留", "待定", "不要", "返回"] {
                 XCTAssertTrue(app.buttons[label].firstMatch.isHittable, "\(degrees)° \(label)")
             }
-            app.buttons["保留"].tap()
-            XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片1.jpg")
-            app.buttons["撤销"].tap()
         }
+        app.buttons["保留"].tap()
+        XCTAssertEqual(app.descendants(matching: .any)["current-photo"].firstMatch.label, "测试照片1.jpg")
     }
 
     func testDuoContinuityWhileEditing() throws {
@@ -224,18 +223,14 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(strip.waitForExistence(timeout: 4))
         let canvas = app.otherElements["immersive-canvas"]
         XCTAssertFalse(canvas.frame.intersects(strip.frame))
-        for name in ["关闭", "撤销", "分享", "查看原图"] {
-            let action = app.buttons[name].firstMatch
-            XCTAssertTrue(action.isHittable, name)
-            XCTAssertFalse(canvas.frame.intersects(action.frame), name)
-        }
+        XCTAssertTrue(app.buttons["immersive-back"].isHittable)
+        for name in ["撤销", "分享", "查看原图"] { XCTAssertFalse(app.buttons[name].exists) }
         screenshot("半展开选片侧栏")
         app.buttons["切换到测试照片1.jpg"].tap()
-        XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片1.jpg")
+        XCTAssertEqual(app.descendants(matching: .any)["current-photo"].firstMatch.label, "测试照片1.jpg")
         app.buttons["保留"].tap()
-        XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片2.jpg")
-        app.buttons["撤销"].tap()
-        XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片1.jpg")
+        XCTAssertEqual(app.descendants(matching: .any)["current-photo"].firstMatch.label, "测试照片2.jpg")
+        app.buttons["immersive-back"].tap()
     }
 
     func testCoarseDecisionUndoAndFine() {
@@ -246,33 +241,39 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["保留"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["上一张"].exists)
         XCTAssertFalse(app.buttons["下一张"].exists)
+        screenshot("初筛浮动操作")
         let canvas = app.otherElements["immersive-canvas"]
         XCTAssertTrue(canvas.exists)
         canvas.pinch(withScale: 2, velocity: 1)
         canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5)).press(forDuration: 0.15, thenDragTo: canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5)))
-        XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片0.jpg", "放大后拖动只平移照片")
+        XCTAssertEqual(app.descendants(matching: .any)["current-photo"].firstMatch.label, "测试照片0.jpg", "放大后拖动只平移照片")
         canvas.doubleTap()
         canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5)).press(forDuration: 0.15, thenDragTo: canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5)))
-        XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片1.jpg")
+        XCTAssertEqual(app.descendants(matching: .any)["current-photo"].firstMatch.label, "测试照片1.jpg")
         canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5)).press(forDuration: 0.15, thenDragTo: canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5)))
-        XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片0.jpg")
+        XCTAssertEqual(app.descendants(matching: .any)["current-photo"].firstMatch.label, "测试照片0.jpg")
         app.buttons["保留"].tap()
-        XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片1.jpg")
-        app.buttons["撤销"].tap()
-        XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片0.jpg")
+        XCTAssertEqual(app.descendants(matching: .any)["current-photo"].firstMatch.label, "测试照片1.jpg")
+        XCTAssertFalse(app.buttons["撤销"].exists)
+        app.buttons["immersive-back"].tap()
+        XCTAssertTrue(openGridMenu())
+        app.buttons["撤销上次决定"].tap()
+        XCTAssertTrue(photo.waitForExistence(timeout: 5))
+        photo.tap()
         app.buttons["保留"].tap()
         for index in 1...5 {
-            XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片\(index).jpg")
+            XCTAssertEqual(app.descendants(matching: .any)["current-photo"].firstMatch.label, "测试照片\(index).jpg")
+            if index == 3 { screenshot("同组逐张决定") }
             app.buttons["待定"].tap()
         }
-        XCTAssertTrue(app.staticTexts["当前范围已完成"].exists)
-        app.buttons["撤销"].tap()
-        XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片5.jpg")
-        app.buttons["关闭"].tap()
-        app.buttons["精筛"].tap(); app.descendants(matching: .any).matching(identifier: "photo-card-fixture-0").firstMatch.tap()
-        XCTAssertFalse(app.buttons["待定"].exists); XCTAssertTrue(app.buttons["保留"].exists)
-        XCTAssertFalse(app.buttons["上一张"].exists)
-        XCTAssertFalse(app.buttons["下一张"].exists)
+        let finish = app.buttons["immersive-finish"]
+        XCTAssertTrue(finish.waitForExistence(timeout: 5))
+        finish.tap()
+        app.buttons["精筛"].tap()
+        XCTAssertTrue(photo.waitForExistence(timeout: 5))
+        photo.tap()
+        XCTAssertFalse(app.buttons["待定"].exists)
+        XCTAssertTrue(app.buttons["保留"].exists)
         screenshot("精筛二选")
     }
     func testImmersiveDecisionControlsRemainAccessibleAfterRotation() {
@@ -282,8 +283,7 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(photo.waitForExistence(timeout: 10)); photo.tap()
 
         let keep = app.buttons["保留"]
-        let undo = app.buttons["撤销"]
-        let close = app.buttons["关闭"]
+        let close = app.buttons["immersive-back"]
         XCTAssertTrue(keep.waitForExistence(timeout: 5))
         rotateToLandscape()
 
@@ -291,9 +291,9 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(window.frame.contains(keep.frame), "横向时保留按钮应留在窗口内")
         XCTAssertTrue(keep.isHittable, "横向时保留按钮仍可操作")
         XCTAssertGreaterThanOrEqual(keep.frame.height, 56, "决定按钮至少高 56pt")
-        XCTAssertTrue(window.frame.contains(undo.frame)); XCTAssertTrue(undo.isHittable)
+        XCTAssertFalse(app.buttons["撤销"].exists)
         XCTAssertTrue(window.frame.contains(close.frame)); XCTAssertTrue(close.isHittable)
-        XCTAssertTrue(app.staticTexts["current-photo"].exists, "当前照片名称应可访问")
+        XCTAssertTrue(app.descendants(matching: .any)["current-photo"].firstMatch.exists, "当前照片名称应可访问")
         screenshot("横向沉浸式决定控件")
         close.tap()
     }
@@ -693,7 +693,7 @@ final class FlowTests: XCTestCase {
         card.tap()
         XCTAssertTrue(app.buttons["保留"].waitForExistence(timeout: 10), "点开照片应当进入沉浸式看图")
         screenshot("14-沉浸式看图")
-        forceTap(app.buttons["关闭"])
+        forceTap(app.buttons["immersive-back"])
         if app.buttons["筛选"].waitForExistence(timeout: 5) {
             app.buttons["筛选"].tap()
             if app.buttons["主体"].waitForExistence(timeout: 5) {

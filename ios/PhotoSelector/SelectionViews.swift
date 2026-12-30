@@ -726,44 +726,50 @@ struct DecisionButtons: View {
     let round: SelectionRound
     let action: (Decision) -> Void
     var body: some View {
-        // Keep a single-row dock whenever it fits. A two-column fallback avoids
-        // turning short folded or landscape layouts into a tall button stack.
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) { buttons }
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) { buttons }
-            VStack(spacing: 10) { buttons }
+        HStack(spacing: 0) {
+            if round == .coarse {
+                decision("待定", .pending, "bookmark")
+                divider
+            }
+            decision("保留", .keep, "checkmark")
+            divider
+            decision("不要", .reject, "xmark")
         }
+        .frame(maxWidth: round == .coarse ? 306 : 216)
+        .photoGlass(cornerRadius: 32)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("immersive-decision-dock")
     }
-    @ViewBuilder private var buttons: some View {
-        if round == .coarse { decision("待定", .pending) }
-        decision("保留", .keep); decision("不要", .reject)
+
+    private var divider: some View {
+        Rectangle().fill(.primary.opacity(0.16)).frame(width: 1, height: 19).accessibilityHidden(true)
     }
-    func decision(_ name: String, _ value: Decision) -> some View {
-        Button { action(value) } label: {
-            Label(name, systemImage: value == .keep ? "checkmark" : value == .reject ? "xmark" : "bookmark")
-                .font(.headline.weight(.semibold))
-                .foregroundStyle(value == .keep ? PhotoPalette.onAccent : Color.primary)
-                .frame(minWidth: 76, maxWidth: .infinity, minHeight: 56)
-                .background(value == .keep ? PhotoPalette.accent : Color.primary.opacity(0.075), in: Capsule())
+
+    private func decision(_ name: String, _ value: Decision, _ symbol: String) -> some View {
+        let identifier = value == .keep ? "keep" : value == .reject ? "reject" : "pending"
+        return Button { action(value) } label: {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(value == .keep ? PhotoPalette.accent : Color.primary)
+                Text(name).font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.75)
+            }
+            .frame(minWidth: 56, maxWidth: .infinity, minHeight: 58)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(name)
+        .accessibilityIdentifier("immersive-decision-\(identifier)")
     }
 }
 private struct ImmersiveControlLayer: View {
     @Environment(\.photoToolbarEdge) private var toolbarEdge
-    let position: String
-    let photoName: String
-    let analysis: String
     let groupNotice: String?
     let round: SelectionRound?
     let finished: Bool
-    let original: Bool
     let onClose: () -> Void
-    let onUndo: () -> Void
-    let onReturn: () -> Void
-    let onToggleOriginal: () -> Void
-    let onShare: () -> Void
+    let onFinish: () -> Void
+    let completionTitle: String
     let onDecision: (Decision) -> Void
     let strip: [LocalAsset]
     let focusID: String?
@@ -777,12 +783,6 @@ private struct ImmersiveControlLayer: View {
                 Color.clear
                     .allowsHitTesting(false)
                     .frame(width: region.width, height: region.height)
-                    .overlay(alignment: .top) {
-                        photoHeading
-                            .padding(.top, insets.top + 8)
-                            .frame(maxWidth: min(620, max(0, region.width - 90)))
-                            .frame(maxWidth: .infinity)
-                    }
                     .overlay {
                         if proxy.duoPanes != nil, !finished {
                             previewStrip(in: region.size)
@@ -791,11 +791,11 @@ private struct ImmersiveControlLayer: View {
                                 .padding(.bottom, region.height > 350 ? 48 : 26)
                         }
                     }
-                    .overlay(alignment: .leading) {
-                        if toolbarEdge == nil { sideRail.padding(.leading, 10) }
+                    .overlay(alignment: .topLeading) {
+                        if toolbarEdge == nil { backControl.padding(.leading, 12).padding(.top, insets.top + 6) }
                     }
                     .overlay(alignment: .bottom) {
-                        if finished || round != nil || !analysis.isEmpty {
+                        if finished || round != nil || groupNotice != nil {
                             VStack(spacing: 8) {
                                 if let groupNotice {
                                     Label(groupNotice, systemImage: "square.stack.3d.up")
@@ -805,22 +805,25 @@ private struct ImmersiveControlLayer: View {
                                         .accessibilityIdentifier("immersive-group-notice")
                                 }
                                 if finished {
-                                    VStack(spacing: 10) {
-                                        Label("当前范围已完成", systemImage: "checkmark.circle")
-                                        Button("返回", action: onReturn)
-                                            .font(.headline)
-                                            .frame(minWidth: 150, minHeight: 56)
-                                            .background(PhotoPalette.accent.opacity(0.25), in: Capsule())
+                                    HStack(spacing: 12) {
+                                        Label("已完成", systemImage: "checkmark.circle.fill")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                        Button(action: onFinish) {
+                                            Text(completionTitle)
+                                                .font(.subheadline.weight(.semibold))
+                                                .frame(minWidth: 76, minHeight: 56)
+                                                .background(PhotoPalette.accent, in: Capsule())
+                                                .foregroundStyle(PhotoPalette.onAccent)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityIdentifier("immersive-finish")
                                     }
-                                    .padding(12).photoGlass(cornerRadius: 24)
+                                    .padding(.horizontal, 10).padding(.vertical, 5)
+                                    .photoGlass(cornerRadius: 28)
                                 } else {
-                                    if !analysis.isEmpty {
-                                        Text(analysis).font(.caption).lineLimit(1).padding(.horizontal, 6)
-                                            .padding(.vertical, 5).photoGlass(cornerRadius: 14)
-                                    }
                                     if let round {
                                         DecisionButtons(round: round, action: onDecision)
-                                            .padding(8).photoGlass(cornerRadius: 28)
                                     }
                                 }
                             }
@@ -836,14 +839,9 @@ private struct ImmersiveControlLayer: View {
         .toolbar {
             if toolbarEdge != nil {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("关闭", systemImage: "xmark", action: onClose)
-                }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if round != nil {
-                        Button("撤销", systemImage: "arrow.uturn.backward", action: onUndo)
-                    }
-                    Button(original ? "使用预览" : "查看原图", systemImage: original ? "photo" : "viewfinder", action: onToggleOriginal)
-                    Button("分享", systemImage: "square.and.arrow.up", action: onShare)
+                    Button("返回", systemImage: "chevron.backward", action: onClose)
+                        .frame(minWidth: 56, minHeight: 56)
+                        .accessibilityIdentifier("immersive-back")
                 }
             }
         }
@@ -851,11 +849,9 @@ private struct ImmersiveControlLayer: View {
 
     @ViewBuilder private func previewStrip(in size: CGSize) -> some View {
         let short = size.height < 350
-        let photo = strip.first { $0.id == focusID }
-        let metadata = [photo?.camera, photo?.equivalentFocalLength.map { "\(Int($0)) mm" },
-                        photo?.takenAt?.formatted(date: .abbreviated, time: .shortened)].compactMap { $0 }.joined(separator: " · ")
         if size.height >= 265 {
-            VStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
                 HStack(spacing: 8) {
                     ForEach(strip) { asset in
                         Button { onFocus(asset.id) } label: {
@@ -876,59 +872,25 @@ private struct ImmersiveControlLayer: View {
                     }
                 }
                 .frame(maxWidth: min(470, CGFloat(strip.count) * 142), maxHeight: min(148, size.height * (short ? 0.20 : 0.26)))
-                if !short && !metadata.isEmpty {
-                    Text(metadata).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                if size.height >= 480, let description = photo?.analysis?.description, !description.isEmpty {
-                    Text(description).font(.callout).lineLimit(3).frame(maxWidth: 345, alignment: .leading)
-                }
+                Spacer(minLength: 0)
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("duo-selection-strip")
         }
     }
 
-    private var photoHeading: some View {
-        VStack(spacing: 3) {
-            Text(position).monospacedDigit().font(.caption.weight(.medium))
-            Text(photoName).font(.caption).lineLimit(1).accessibilityIdentifier("current-photo")
-        }
-        .padding(.horizontal, 14).padding(.vertical, 7)
-        .background(.black.opacity(0.36), in: Capsule())
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var sideRail: some View {
-        VStack(spacing: 8) {
-            floatingAction("xmark", label: "关闭", action: onClose)
-            if round != nil { floatingAction("arrow.uturn.backward", label: "撤销", action: onUndo) }
-            Menu {
-                Button(original ? "使用预览" : "查看原图", action: onToggleOriginal)
-                Button("下载／分享原片", action: onShare)
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 44, height: 48)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("更多照片操作")
-        }
-        .padding(5)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1))
-        .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
-    }
-
-    private func floatingAction(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 16, weight: .semibold))
-                .frame(width: 44, height: 48)
+    private var backControl: some View {
+        Button(action: onClose) {
+            Image(systemName: "chevron.backward")
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: 46, height: 46)
                 .contentShape(Circle())
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(label)
+        .accessibilityLabel("返回")
+        .accessibilityIdentifier("immersive-back")
     }
 
     private func controlRegion(in proxy: GeometryProxy) -> CGRect {
@@ -969,15 +931,17 @@ struct ImmersiveView: View {
     @State private var scaleBase: CGFloat = 1
     @State private var offset = CGSize.zero
     @State private var baseOffset = CGSize.zero
-    @State private var original = false
-    @State private var sharing: URL?
     @State private var finished = false
     @State private var visitedReviewIDs = Set<String>()
     let reviewed: Bool
-    init(ids: [String], initialID: String, batchID: String?, round: SelectionRound, reviewed: Bool = false) {
+    let onComplete: (() -> Void)?
+    let completionTitle: String?
+    init(ids: [String], initialID: String, batchID: String?, round: SelectionRound, reviewed: Bool = false,
+         onComplete: (() -> Void)? = nil, completionTitle: String? = nil) {
         _ids = State(initialValue: ids)
         _index = State(initialValue: ids.firstIndex(of: initialID) ?? 0)
         self.initialID = initialID; self.batchID = batchID; self.round = round; self.reviewed = reviewed
+        self.onComplete = onComplete; self.completionTitle = completionTitle
     }
     var current: LocalAsset? { ids.indices.contains(index) ? model.assetByID[ids[index]] : nil }
     /// Share of the canvas reserved for the neighbouring photos.
@@ -1014,32 +978,15 @@ struct ImmersiveView: View {
     private var workspace: some View {
         DuoLayout(hinge: model.hinge, style: .immersive) {
             ImmersiveControlLayer(
-                position: "\(min(index + 1, ids.count))/\(ids.count)",
-                photoName: current?.name ?? "",
-                analysis: current?.analysis?.labels.joined(separator: " · ") ?? "",
                 groupNotice: groupNotice,
                 round: batchID == nil ? nil : round,
                 finished: finished,
-                original: original,
                 onClose: { dismiss() },
-                onUndo: {
-                    model.undo()
-                    if let focus = model.focusedID, let i = ids.firstIndex(of: focus) {
-                        index = i
-                        if reviewed { visitedReviewIDs.remove(focus) }
-                    }
-                    resetZoom()
-                    finished = false
+                onFinish: {
+                    onComplete?()
+                    dismiss()
                 },
-                onReturn: { dismiss() },
-                onToggleOriginal: { original.toggle() },
-                onShare: {
-                    Task {
-                        do {
-                            if let asset = current { sharing = try await model.media.exportOriginal(asset, allowNetwork: model.allowCloudDownload) }
-                        } catch { model.error = error.localizedDescription }
-                    }
-                },
+                completionTitle: completionTitle ?? "完成",
                 onDecision: { decision in
                     guard let batchID, let current, !finished else { return }
                     let next = nextPhoto(after: current.id)
@@ -1087,7 +1034,6 @@ struct ImmersiveView: View {
             model.focusedID = initialID
             visitedReviewIDs.removeAll()
         }
-        .sheet(isPresented: Binding(get: { sharing != nil }, set: { if !$0 { sharing = nil } })) { if let sharing { ShareSheet(items: [sharing]) } }
     }
     @ViewBuilder
     private func canvas(size: CGSize, divided: Bool) -> some View {
@@ -1111,8 +1057,10 @@ struct ImmersiveView: View {
                         let selected = id == current?.id
                         if selected {
                             comparisonCard(asset, selected: true)
-                                .accessibilityLabel(asset.name + ", 当前选择")
-                                .accessibilityIdentifier("similar-comparison-photo-\(id)")
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(asset.name)
+                                .accessibilityAddTraits(.isSelected)
+                                .accessibilityIdentifier("current-photo")
                                 .allowsHitTesting(false)
                         } else {
                             Button {
@@ -1136,7 +1084,7 @@ struct ImmersiveView: View {
 
     private func comparisonCard(_ asset: LocalAsset, selected: Bool) -> some View {
         ZStack(alignment: .bottomLeading) {
-            AssetImage(asset: asset, size: selected && original ? 6000 : 1600, original: selected && original)
+            AssetImage(asset: asset, size: 1600)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .scaleEffect(selected ? scale : 1)
                 .offset(x: selected ? offset.width : 0, y: selected ? offset.height : 0)
@@ -1172,7 +1120,10 @@ struct ImmersiveView: View {
             if !divided && hasPrevious { neighbour(delta: -1, width: strip, height: size.height).offset(x: strip / 2 - size.width / 2) }
             if !divided && hasNext { neighbour(delta: 1, width: strip, height: size.height).offset(x: size.width - strip / 2 - size.width / 2) }
             if let current {
-                AssetImage(asset: current, size: original ? 6000 : 1600, original: original)
+                AssetImage(asset: current, size: 1600)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(current.name)
+                    .accessibilityIdentifier("current-photo")
                     .frame(width: photoWidth, height: photoHeight)
                     .scaleEffect(scale)
                     .offset(x: bandCenter - size.width / 2 + offset.width, y: offset.height)
@@ -1228,7 +1179,7 @@ struct ImmersiveView: View {
         resetZoom()
     }
     func move(_ delta: Int) { index = min(max(0, index + delta), max(0, ids.count - 1)); resetZoom() }
-    private func resetZoom() { scale = 1; scaleBase = 1; offset = .zero; baseOffset = .zero; original = false; model.focusedID = current?.id }
+    private func resetZoom() { scale = 1; scaleBase = 1; offset = .zero; baseOffset = .zero; model.focusedID = current?.id }
 }
 struct ShareSheet: UIViewControllerRepresentable {
     let items: [Any]
