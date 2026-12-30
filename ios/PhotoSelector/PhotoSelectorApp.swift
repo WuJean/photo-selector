@@ -937,6 +937,10 @@ struct GalleryView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                                 .contentShape(Rectangle())
                                 .onTapGesture { selected = asset }
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(asset.name)
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityIdentifier("gallery-photo-\(asset.id)")
                         }
                     }
                 }

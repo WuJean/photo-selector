@@ -999,6 +999,10 @@ struct ImmersiveView: View {
     @State private var baseOffset = CGSize.zero
     @State private var finished = false
     @State private var visitedReviewIDs = Set<String>()
+    @State private var showOriginal = false
+    @State private var exported: URL?
+    @State private var exportError: String?
+    @State private var exporting = false
     let reviewed: Bool
     let onComplete: (() -> Void)?
     let completionTitle: String?
@@ -1020,7 +1024,7 @@ struct ImmersiveView: View {
         return SelectionPresentation.activeGroup(for: id, in: ids, groups: model.groups)
     }
     private var groupNotice: String? {
-        guard let id = current?.id else { return nil }
+        guard batchID != nil, let id = current?.id else { return nil }
         return SelectionPresentation.notice(for: id, in: ids, groups: model.groups, assets: model.state.assets)
     }
     private var stripAssets: [LocalAsset] {
@@ -1033,12 +1037,47 @@ struct ImmersiveView: View {
     var body: some View {
         NavigationStack {
             workspace
+                .overlay(alignment: .topTrailing) {
+                    if batchID == nil, let current {
+                        galleryActions(for: current).padding(12)
+                    }
+                }
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbarVisibility(toolbarEdge == nil ? .hidden : .visible, for: .navigationBar)
                 .toolbarBackground(.hidden, for: .navigationBar)
         }
         .preferredColorScheme(.dark)
         .photoStudioChrome()
+    }
+
+    private func galleryActions(for asset: LocalAsset) -> some View {
+        Menu {
+            Button(showOriginal ? "查看预览" : "查看原图", systemImage: "viewfinder") {
+                showOriginal.toggle()
+            }
+            Button("分享原片", systemImage: "square.and.arrow.up") {
+                exporting = true
+                Task {
+                    defer { exporting = false }
+                    do {
+                        let url = try await model.media.exportOriginal(asset, allowNetwork: model.allowCloudDownload)
+                        if asset.id == current?.id { exported = url }
+                    } catch { exportError = error.localizedDescription }
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis").frame(width: 46, height: 46)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .disabled(exporting)
+        .accessibilityLabel("照片操作")
+        .accessibilityIdentifier("gallery-actions")
+        .sheet(isPresented: Binding(get: { exported != nil }, set: { if !$0 { exported = nil } })) {
+            if let exported { ShareSheet(items: [exported]) }
+        }
+        .alert("未能分享原片", isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
+            Button("好") { exportError = nil }
+        } message: { Text(exportError ?? "") }
     }
 
     private var workspace: some View {
@@ -1104,7 +1143,7 @@ struct ImmersiveView: View {
     @ViewBuilder
     private func canvas(size: CGSize, divided: Bool) -> some View {
         let landscapeOrExpanded = size.width > size.height || size.width >= 610
-        if !divided && activeGroup.count > 1 && landscapeOrExpanded {
+        if batchID != nil && !divided && activeGroup.count > 1 && landscapeOrExpanded {
             comparisonCanvas(size: size)
         } else {
             singlePhotoCanvas(size: size, divided: divided)
@@ -1149,28 +1188,19 @@ struct ImmersiveView: View {
     }
 
     private func comparisonCard(_ asset: LocalAsset, selected: Bool) -> some View {
-        ZStack(alignment: .bottomLeading) {
-            AssetImage(asset: asset, size: 1600)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .scaleEffect(selected ? scale : 1)
-                .offset(x: selected ? offset.width : 0, y: selected ? offset.height : 0)
-                .allowsHitTesting(false)
-            if selected {
-                Text("正在选择")
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(12)
+        AssetImage(asset: asset, size: 1600)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .scaleEffect(selected ? scale : 1)
+            .offset(x: selected ? offset.width : 0, y: selected ? offset.height : 0)
+            .allowsHitTesting(false)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(selected ? PhotoPalette.lightSky : Color.white.opacity(0.34), lineWidth: selected ? 3 : 1)
             }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(selected ? PhotoPalette.lightSky : Color.white.opacity(0.34), lineWidth: selected ? 3 : 1)
-        }
-        .shadow(color: selected ? PhotoPalette.lightSky.opacity(0.20) : .black.opacity(0.16), radius: selected ? 18 : 8, y: 5)
+            .shadow(color: selected ? PhotoPalette.lightSky.opacity(0.20) : .black.opacity(0.16), radius: selected ? 18 : 8, y: 5)
     }
 
     /// Single-frame mode preserves the whole photograph and uses a softened
@@ -1186,7 +1216,7 @@ struct ImmersiveView: View {
             if !divided && hasPrevious { neighbour(delta: -1, width: strip, height: size.height).offset(x: strip / 2 - size.width / 2) }
             if !divided && hasNext { neighbour(delta: 1, width: strip, height: size.height).offset(x: size.width - strip / 2 - size.width / 2) }
             if let current {
-                AssetImage(asset: current, size: 1600)
+                AssetImage(asset: current, size: showOriginal ? 6000 : 1600, original: showOriginal)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(current.name)
                     .accessibilityIdentifier("current-photo")
@@ -1245,7 +1275,7 @@ struct ImmersiveView: View {
         resetZoom()
     }
     func move(_ delta: Int) { index = min(max(0, index + delta), max(0, ids.count - 1)); resetZoom() }
-    private func resetZoom() { scale = 1; scaleBase = 1; offset = .zero; baseOffset = .zero; model.focusedID = current?.id }
+    private func resetZoom() { scale = 1; scaleBase = 1; offset = .zero; baseOffset = .zero; showOriginal = false; model.focusedID = current?.id }
 }
 struct ShareSheet: UIViewControllerRepresentable {
     let items: [Any]

@@ -199,6 +199,19 @@ final class FlowTests: XCTestCase {
         let trip = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟旅行")).firstMatch
         XCTAssertTrue(trip.waitForExistence(timeout: 10)); trip.tap()
         XCTAssertTrue(app.navigationBars["模拟旅行"].waitForExistence(timeout: 5)); screenshot("作品集照片墙")
+        let photo = app.buttons["gallery-photo-fixture-6"]
+        XCTAssertTrue(photo.waitForExistence(timeout: 6))
+        photo.tap()
+        let actions = app.buttons["gallery-actions"]
+        XCTAssertTrue(actions.waitForExistence(timeout: 6))
+        XCTAssertFalse(app.buttons["保留"].exists)
+        actions.tap()
+        XCTAssertTrue(app.buttons["分享原片"].waitForExistence(timeout: 5))
+        app.buttons["查看原图"].tap()
+        actions.tap()
+        XCTAssertTrue(app.buttons["查看预览"].waitForExistence(timeout: 5))
+        app.buttons["查看预览"].tap()
+        app.buttons["immersive-back"].tap()
         rotateToLandscape(); screenshot("展开横向照片墙")
     }
     func testHalfOpenPhotoStripAndDecision() throws {
@@ -230,6 +243,7 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["保留"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["上一张"].exists)
         XCTAssertFalse(app.buttons["下一张"].exists)
+        XCTAssertFalse(app.buttons["gallery-actions"].exists)
         screenshot("初筛浮动操作")
         let canvas = app.otherElements["immersive-canvas"]
         XCTAssertTrue(canvas.exists)
