@@ -269,7 +269,9 @@ final class FlowTests: XCTestCase {
         app.buttons["作品集"].tap()
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟旅行")).firstMatch.tap()
         app.buttons["智能拼图"].tap()
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模板")).firstMatch.tap()
+        let browse = app.buttons["collage-templates"].firstMatch
+        XCTAssertTrue(browse.waitForExistence(timeout: 6))
+        browse.tap()
         let grid = app.buttons["layout-grid"]
         XCTAssertTrue(grid.waitForExistence(timeout: 4))
         grid.tap()
@@ -338,16 +340,13 @@ final class FlowTests: XCTestCase {
         let save = app.buttons["保存"].firstMatch
         let close = app.buttons["关闭"].firstMatch
         let isLandscape = window.frame.width > window.frame.height
-        let isDuoActiveDisplay = abs(window.frame.width - 466) < 2 && abs(window.frame.height - 678) < 2
-        if !isLandscape && isDuoActiveDisplay {
-            // The iPhone Duo simulator accepted the orientation request but
-            // retained its current 466×678 active display viewport. Keep the
-            // reachability assertion meaningful without claiming this is a
-            // landscape layout; standard iPhone simulators must rotate.
-            print("iPhone Duo retained its active display viewport after a landscape orientation request")
-        } else {
-            XCTAssertTrue(isLandscape, "非 Duo 模拟器应切换到横屏布局")
-        }
+        #if compiler(>=6.4.4)
+        if #available(iOS 27.1, *), XCUIDevice.shared.hinge != nil {
+            XCTAssertTrue(filledCell.isHittable, "旋转后要保留当前画格")
+        } else { XCTAssertTrue(isLandscape) }
+        #else
+        XCTAssertTrue(isLandscape)
+        #endif
         XCTAssertTrue(window.frame.contains(save.frame), "横屏操作栏的保存按钮应留在可见窗口内")
         XCTAssertTrue(window.frame.contains(close.frame), "横屏操作栏的关闭按钮应留在可见窗口内")
         XCTAssertTrue(save.isHittable, "横屏保存按钮应保持可操作")

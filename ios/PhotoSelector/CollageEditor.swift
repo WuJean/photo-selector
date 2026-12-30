@@ -135,10 +135,15 @@ struct CollageEditor: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let landscape = geometry.offersTwoColumns || (geometry.size.width > geometry.size.height && geometry.size.width >= 540)
             Group {
-                if landscape { landscapeLayout(size: geometry.size) }
-                else { portraitLayout(size: geometry.size) }
+                if geometry.duoPanes != nil || (geometry.offersTwoColumns && geometry.size.height >= 465) { landscapeLayout(size: geometry.size) }
+                else if geometry.size.width > geometry.size.height {
+                    HStack(spacing: 6) {
+                        canvas
+                        ScrollView { editorControls }.frame(width: geometry.size.width * 0.46)
+                        actionRail
+                    }.padding(6)
+                } else { portraitLayout(size: geometry.size) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .photoBackdrop()
@@ -277,7 +282,7 @@ struct CollageEditor: View {
     private var portraitDock: some View {
         HStack(spacing: 4) {
             Button { showTemplates = true } label: { dockItem("模板", symbol: "square.grid.2x2") }
-                .buttonStyle(.plain)
+                .buttonStyle(.plain).accessibilityIdentifier("collage-templates")
             dockButton("随机", symbol: "shuffle", action: randomize)
             dockButton("AI 搭配", symbol: "sparkles", action: { Task { await recommend() } })
             dockButton("替换", symbol: "arrow.triangle.2.circlepath", action: { showReplace = true })
@@ -321,7 +326,7 @@ struct CollageEditor: View {
                     .frame(maxWidth: .infinity, minHeight: 43)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.plain).accessibilityIdentifier("collage-templates")
             Picker("布局", selection: Binding(get: { draft.layout }, set: setLayout)) {
                 Text("三张横图").tag("rows"); Text("三张竖图").tag("columns"); Text("一大两小").tag("hero"); Text("四宫格").tag("grid")
             }.pickerStyle(.menu)
@@ -844,12 +849,12 @@ private struct CollageInteractiveCanvas: View {
                     .frame(width: frame.width, height: frame.height)
                     .clipped()
             } else {
-                RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.08))
+                RoundedRectangle(cornerRadius: 5).fill(Color(white: 0.22))
                     .overlay {
                         VStack(spacing: 6) {
                             Image(systemName: "plus").font(.title3.weight(.medium))
                             Text("添加照片").font(.caption)
-                        }.foregroundStyle(.secondary)
+                        }.foregroundStyle(.white.opacity(0.85))
                     }
             }
             if activeCell == index {
