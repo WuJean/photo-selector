@@ -52,7 +52,7 @@ struct CollageEditor: View {
     @State private var showTags = false
     @State private var showReplace = false
     @State private var showTemplates = false
-    private enum FollowUp { case templates, replacement }
+    private enum FollowUp { case templates, replacement, saveTemplate }
     @State private var followUp: FollowUp?
     @State private var showSettings = false
     @State private var showTemplateNamePrompt = false
@@ -190,7 +190,9 @@ struct CollageEditor: View {
         }
         .onDisappear { persist() }
         .sheet(isPresented: $showReplace) { replacementPicker }
-        .sheet(isPresented: $showTemplates) { templatePicker }
+        .sheet(isPresented: $showTemplates, onDismiss: {
+            if followUp == .saveTemplate { followUp = nil; requestTemplateName() }
+        }) { templatePicker }
         .sheet(isPresented: $showSettings, onDismiss: {
             if followUp == .templates { showTemplates = true }
             if followUp == .replacement { showReplace = true }
@@ -330,6 +332,19 @@ struct CollageEditor: View {
         .contentShape(Rectangle())
     }
 
+    @ViewBuilder private var arrangementActions: some View {
+        Button(action: randomize) {
+            Label("随机组合", systemImage: "shuffle").fixedSize(horizontal: true, vertical: false)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent).tint(PhotoPalette.accent).foregroundStyle(PhotoPalette.onAccent)
+        Button { Task { await recommend() } } label: {
+            Label("AI 搭配", systemImage: "sparkles").fixedSize(horizontal: true, vertical: false)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.bordered).disabled(saving)
+    }
+
     private var editorControls: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
@@ -337,11 +352,9 @@ struct CollageEditor: View {
                 Spacer()
                 Text("\(candidates.count) 张可选").font(.caption).foregroundStyle(.secondary)
             }
-            HStack(spacing: 8) {
-                Button(action: randomize) { Label("随机组合", systemImage: "shuffle").frame(maxWidth: .infinity, minHeight: 44) }
-                    .buttonStyle(.borderedProminent).tint(PhotoPalette.accent).foregroundStyle(PhotoPalette.onAccent)
-                Button { Task { await recommend() } } label: { Label("AI 搭配", systemImage: "sparkles").frame(maxWidth: .infinity, minHeight: 44) }
-                    .buttonStyle(.bordered).disabled(saving)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { arrangementActions }
+                VStack(spacing: 8) { arrangementActions }
             }
             Button { if showSettings { followUp = .templates; showSettings = false } else { showTemplates = true } } label: {
                 Label("浏览模板", systemImage: "square.grid.2x2")
@@ -364,7 +377,6 @@ struct CollageEditor: View {
                     TextField("文字水印", text: $draft.watermark).textFieldStyle(.roundedBorder)
                 }.padding(.top, 8)
             }
-            templateSaveRow
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -425,7 +437,7 @@ struct CollageEditor: View {
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("collage-template-\(template.id)")
                     }
-                    Button { showTemplates = false; requestTemplateName() } label: {
+                    Button { followUp = .saveTemplate; showTemplates = false } label: {
                         Label("把当前布局保存为模板", systemImage: "plus")
                             .frame(maxWidth: .infinity, minHeight: 48)
                     }
@@ -480,13 +492,6 @@ struct CollageEditor: View {
             }
             .padding(14)
             .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 18))
-        }
-    }
-
-    private var templateSaveRow: some View {
-        HStack(spacing: 8) {
-            TextField("模板名称", text: $templateName).textFieldStyle(.roundedBorder)
-            Button("保存模板") { saveTemplate() }.buttonStyle(.bordered).disabled(templateName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 
