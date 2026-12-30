@@ -174,15 +174,17 @@ public struct LocalLibraryState: Codable, Sendable {
         isAdmitted(id) || portfolios.contains { $0.assetIDs.contains(id) } || tasks.contains { $0.assetID == id && $0.status == .running }
     }
     public mutating func reconcileTasks() {
-        for asset in assets where isAdmitted(asset.id) && asset.analysis == nil {
-            if !tasks.contains(where: { $0.assetID == asset.id }) { tasks.append(AnalysisTask(asset.id, tags: tags)) }
-            else if let i = tasks.firstIndex(where: { $0.assetID == asset.id }), let previous = tasks[i].statusBeforeRemoval {
+        let admitted = Set(batches.flatMap { $0.photos.filter(\.admitted).map(\.assetID) })
+        var positions = Dictionary(tasks.indices.map { (tasks[$0].assetID, $0) }, uniquingKeysWith: min)
+        for asset in assets where admitted.contains(asset.id) && asset.analysis == nil {
+            if positions[asset.id] == nil { positions[asset.id] = tasks.count; tasks.append(AnalysisTask(asset.id, tags: tags)) }
+            else if let i = positions[asset.id], let previous = tasks[i].statusBeforeRemoval {
                 tasks[i].status = previous == .running ? .waiting : previous
                 tasks[i].statusBeforeRemoval = nil
                 tasks[i].generation = UUID().uuidString
             }
         }
-        for i in tasks.indices where !isAdmitted(tasks[i].assetID) && tasks[i].status != .complete && tasks[i].status != .cancelled {
+        for i in tasks.indices where !admitted.contains(tasks[i].assetID) && tasks[i].status != .complete && tasks[i].status != .cancelled {
             tasks[i].statusBeforeRemoval = tasks[i].status
             tasks[i].status = .cancelled; tasks[i].generation = UUID().uuidString
         }
@@ -208,12 +210,13 @@ public struct LocalLibraryState: Codable, Sendable {
         reconcileTasks()
     }
     public mutating func decide(batchID: String, ids: [String], round: SelectionRound, decision: Decision, focusID: String?, now: Date = Date()) throws {
+        let selected = Set(ids)
         guard let index = batches.firstIndex(where: { $0.id == batchID }), !ids.isEmpty,
-              Set(ids).isSubset(of: Set(batches[index].photos.map(\.assetID))),
+              selected.isSubset(of: Set(batches[index].photos.map(\.assetID))),
               round != .fine || decision != .pending else { throw PhotoError.message("无效的选片操作") }
-        if round == .fine && batches[index].photos.contains(where: { ids.contains($0.assetID) && !$0.admitted }) { throw PhotoError.message("请先完成粗筛") }
-        let old = batches[index].photos.filter { ids.contains($0.assetID) }
-        for i in batches[index].photos.indices where ids.contains(batches[index].photos[i].assetID) {
+        if round == .fine && batches[index].photos.contains(where: { selected.contains($0.assetID) && !$0.admitted }) { throw PhotoError.message("请先完成粗筛") }
+        let old = batches[index].photos.filter { selected.contains($0.assetID) }
+        for i in batches[index].photos.indices where selected.contains(batches[index].photos[i].assetID) {
             if round == .coarse {
                 let previous = batches[index].photos[i].coarse
                 batches[index].photos[i].coarse = decision
@@ -226,7 +229,10 @@ public struct LocalLibraryState: Codable, Sendable {
     }
     public mutating func undoDecision() throws -> String? {
         guard let action = undo.popLast(), let index = batches.firstIndex(where: { $0.id == action.batchID }) else { throw PhotoError.message("没有可撤销的操作") }
-        for photo in action.photos { if let i = batches[index].photos.firstIndex(where: { $0.assetID == photo.assetID }) { batches[index].photos[i] = photo } }
+        let previous = Dictionary(action.photos.map { ($0.assetID, $0) }, uniquingKeysWith: { first, _ in first })
+        for i in batches[index].photos.indices {
+            if let photo = previous[batches[index].photos[i].assetID] { batches[index].photos[i] = photo }
+        }
         reconcileTasks(); return action.focusID
     }
     public mutating func addToPortfolio(_ ids: [String], portfolioID: String) throws {
@@ -241,10 +247,17 @@ public struct LocalLibraryState: Codable, Sendable {
         assets[i].analysis = result; tasks[task].status = .complete; tasks[task].message = ""
     }
     public func cleanupCandidates(now: Date) -> [String] {
-        assets.filter { asset in
-            !isReferenced(asset.id) && batches.contains { batch in batch.photos.contains { $0.assetID == asset.id && $0.coarse == .reject && ($0.cleanupAt.map { $0 <= now } ?? false) } }
-            && !batches.contains { batch in batch.photos.contains { $0.assetID == asset.id && $0.coarse != .reject } }
-        }.map(\.id)
+        var protected = Set(portfolios.flatMap(\.assetIDs))
+        protected.formUnion(tasks.filter { $0.status == .running }.map(\.assetID))
+        var expired = Set<String>()
+        for batch in batches {
+            for photo in batch.photos {
+                if photo.coarse == .reject, let deadline = photo.cleanupAt, deadline <= now {
+                    expired.insert(photo.assetID)
+                } else { protected.insert(photo.assetID) }
+            }
+        }
+        return assets.compactMap { expired.contains($0.id) && !protected.contains($0.id) ? $0.id : nil }
     }
 }
 
@@ -252,16 +265,77 @@ public struct LocalLibraryState: Codable, Sendable {
 public final class LocalLibrary {
     private let store: ProjectStore
     public private(set) var state: LocalLibraryState
+    // Page IDs and sizes are part of the disk format. The manifest contains the
+    // small fields and batch headers only. A v1 database migrates on first write.
+    private struct Manifest: Codable {
+        var header: LocalLibraryState
+        var assetCount: Int
+        var taskCount: Int
+        var batchSizes: [Int]
+    }
+    private static let pageSize = 64
+    private static let manifestKey = "ios-library-pages-v2"
+    private var hasPages = false
+    private static func pages(_ count: Int) -> Int { count == 0 ? 0 : (count - 1) / pageSize + 1 }
+    private static func read<T: Decodable>(_ type: T.Type, from store: ProjectStore, prefix: String, count: Int) throws -> [T] {
+        var result = [T]()
+        guard count >= 0 else { throw PhotoError.message("照片库索引无效") }
+        for page in 0..<pages(count) {
+            guard let values = try store.load([T].self, id: "\(prefix)-\(page)"),
+                  values.count == min(pageSize, count - result.count) else { throw PhotoError.message("照片库数据缺失") }
+            result += values
+        }
+        return result
+    }
     public init(url: URL) throws {
         store = try ProjectStore(url: url)
-        state = try store.load(LocalLibraryState.self, id: "ios-library-v1") ?? LocalLibraryState()
+        if let manifest = try store.load(Manifest.self, id: Self.manifestKey) {
+            state = manifest.header
+            guard state.batches.count == manifest.batchSizes.count else { throw PhotoError.message("批次索引无效") }
+            state.assets = try Self.read(LocalAsset.self, from: store, prefix: "assets", count: manifest.assetCount)
+            state.tasks = try Self.read(AnalysisTask.self, from: store, prefix: "tasks", count: manifest.taskCount)
+            for i in state.batches.indices {
+                state.batches[i].photos = try Self.read(BatchPhoto.self, from: store, prefix: "batch-\(i)", count: manifest.batchSizes[i])
+            }
+            hasPages = true
+        } else {
+            state = try store.load(LocalLibraryState.self, id: "ios-library-v1") ?? LocalLibraryState()
+        }
         guard state.version == 1 else { throw PhotoError.message("照片库版本不兼容") }
         for i in state.tasks.indices where state.tasks[i].status == .running { state.tasks[i].status = .waiting }
     }
     public func transaction<T>(_ action: (inout LocalLibraryState) throws -> T) throws -> T {
         var next = state
         let result = try action(&next)
-        try store.save(next, id: "ios-library-v1")
+        var writes = [String: Data]()
+        var removing: [String] = hasPages ? [] : ["ios-library-v1"]
+        let encoder = JSONEncoder()
+        func update<Row: Encodable & Equatable>(_ prefix: String, _ old: [Row], _ rows: [Row]) throws {
+            if hasPages && old == rows { return }
+            let size = Self.pageSize
+            for page in 0..<max(Self.pages(old.count), Self.pages(rows.count)) {
+                let key = "\(prefix)-\(page)"
+                let start = page * size
+                if start >= rows.count { removing.append(key); continue }
+                let end = min(start + size, rows.count)
+                if hasPages, min(start + size, old.count) == end, old[start..<end] == rows[start..<end] { continue }
+                writes[key] = try encoder.encode(Array(rows[start..<end]))
+            }
+        }
+        try update("assets", state.assets, next.assets)
+        try update("tasks", state.tasks, next.tasks)
+        var header = next
+        header.assets = []; header.tasks = []
+        for i in 0..<max(state.batches.count, next.batches.count) {
+            let before = state.batches.indices.contains(i) ? state.batches[i].photos : []
+            let after = next.batches.indices.contains(i) ? next.batches[i].photos : []
+            try update("batch-\(i)", before, after)
+            if header.batches.indices.contains(i) { header.batches[i].photos = [] }
+        }
+        let manifest = Manifest(header: header, assetCount: next.assets.count, taskCount: next.tasks.count, batchSizes: next.batches.map { $0.photos.count })
+        writes[Self.manifestKey] = try encoder.encode(manifest)
+        try store.saveDocuments(writes, removing: removing)
+        hasPages = true
         state = next
         return result
     }
@@ -270,6 +344,7 @@ public final class LocalLibrary {
 public enum PhotoSearch {
     public static func filter(_ assets: [LocalAsset], keyword: String, tags: [String], any: Bool = false) -> [LocalAsset] {
         let words = keyword.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        if words.isEmpty && tags.isEmpty { return assets }
         return assets.filter { asset in
             let labels = asset.analysis?.labels ?? []
             let text = ([asset.name, asset.analysis?.description ?? ""] + labels).joined(separator: " ").lowercased()
@@ -284,17 +359,30 @@ public enum PhotoSearch {
             guard let id = cells[i].assetID, let asset = candidates.first(where: { $0.id == id }), matches(asset, requirements[i]), !used.contains(id) else { throw PhotoError.message("锁定照片不符合当前筛选或模板，请调整条件或解锁") }
             used.insert(id)
         }
-        // Backtracking prevents a flexible first slot from starving a constrained later slot.
-        func fill(_ index: Int) -> Bool {
-            if index == cells.count { return true }
-            if cells[index].locked { return fill(index + 1) }
-            for asset in candidates.shuffled() where !used.contains(asset.id) && matches(asset, requirements[index]) {
-                used.insert(asset.id); result[index] = CollageCell(asset.id)
-                if fill(index + 1) { return true }; used.remove(asset.id)
+        // Match constrained slots first. Augmenting paths reassign a flexible
+        // slot without enumerating all permutations when a template is impossible.
+        let available = candidates.filter { !used.contains($0.id) }.shuffled()
+        let open = cells.indices.filter { !cells[$0].locked }
+        let pools = Dictionary(uniqueKeysWithValues: open.map { index in
+            (index, available.filter { matches($0, requirements[index]) }.map(\.id))
+        })
+        var owner = [String: Int]()
+        func assign(_ slot: Int, visited: inout Set<String>) -> Bool {
+            for id in pools[slot] ?? [] where visited.insert(id).inserted {
+                if let other = owner[id], !assign(other, visited: &visited) { continue }
+                owner[id] = slot
+                result[slot] = CollageCell(id)
+                return true
             }
             return false
         }
-        guard fill(0) else { throw PhotoError.message("当前范围无法满足模板各格的主体／景别，请补充照片或调整模板") }
+        for slot in open.sorted(by: { pools[$0]!.count < pools[$1]!.count }) {
+            var visited = Set<String>()
+            guard assign(slot, visited: &visited) else {
+                let detail = [requirements[slot].subject, requirements[slot].distance].filter { !$0.isEmpty }.joined()
+                throw PhotoError.message("第 \(slot + 1) 格缺少可用照片\(detail.isEmpty ? "" : "（" + detail + "）")，请调整条件或增加照片")
+            }
+        }
         return result
     }
     public static func matches(_ asset: LocalAsset, _ requirement: CollageSlot) -> Bool {

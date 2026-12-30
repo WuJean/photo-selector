@@ -18,6 +18,7 @@ func throwsError(_ action: () throws -> Void) throws {
             ("两轮决定、撤销与三小时边界", { try LocalLibraryTests.decisions() }),
             ("跨批次与作品集引用保护", { try LocalLibraryTests.references() }),
             ("AI 校验与迟到结果", { try LocalLibraryTests.analysis() }),
+            ("旧库迁移、跨页撤销、缩减与重启", { try LocalLibraryTests.pagedMigration() }),
             ("本地事务回滚与恢复", { try LocalLibraryTests.transaction() }),
             ("拼图草稿新旧格式持久化", { try LocalLibraryTests.collageDraftPersistence() }),
             ("备份合并模板与缺失分析任务", { try LocalLibraryTests.restoredMerge() }),

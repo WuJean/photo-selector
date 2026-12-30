@@ -23,8 +23,28 @@ public final class ProjectStore {
     }
     private func error() -> PhotoError { .message(String(cString: sqlite3_errmsg(db))) }
     public func save<T: Encodable>(_ value: T, id: String) throws {
-        let data = try JSONEncoder().encode(value)
+        try saveDocuments([id: JSONEncoder().encode(value)])
+    }
+    /// Replace the index and its changed pages together, including on power loss.
+    func saveDocuments(_ writes: [String: Data], removing: [String] = []) throws {
         lock.lock(); defer { lock.unlock() }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            for (id, data) in writes { try put(data, id: id) }
+            for id in removing {
+                var statement: OpaquePointer?
+                guard sqlite3_prepare_v2(db, "DELETE FROM documents WHERE id=?", -1, &statement, nil) == SQLITE_OK else { throw error() }
+                defer { sqlite3_finalize(statement) }
+                sqlite3_bind_text(statement, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                guard sqlite3_step(statement) == SQLITE_DONE else { throw error() }
+            }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+    private func put(_ data: Data, id: String) throws {
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, "INSERT INTO documents VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body, updated=excluded.updated", -1, &statement, nil) == SQLITE_OK else { throw error() }
         defer { sqlite3_finalize(statement) }

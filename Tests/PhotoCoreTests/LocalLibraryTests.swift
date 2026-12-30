@@ -52,6 +52,40 @@ enum LocalLibraryTests {
             try equal(s.tasks[0].status, status)
         }
     }
+    static func pagedMigration() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("test.sqlite")
+        var s = LocalLibraryState()
+        var batch = ImportBatch(name: "old")
+        for i in 0..<135 {
+            let asset = LocalAsset(source: .photos, sourceID: "\(i)", name: "\(i).jpg")
+            s.assets.append(asset); batch.photos.append(BatchPhoto(asset.id))
+        }
+        s.batches = [batch]
+        let store = try ProjectStore(url: url)
+        try store.save(s, id: "ios-library-v1")
+        let lib = try LocalLibrary(url: url)
+        let ids = s.assets.map(\.id)
+        try lib.transaction { try $0.decide(batchID: batch.id, ids: ids, round: .coarse, decision: .keep, focusID: ids.last) }
+        let again = try LocalLibrary(url: url)
+        try equal(again.state.assets, s.assets)
+        try equal(again.state.tasks.count, ids.count)
+        try again.transaction { state in
+            try equal(try state.undoDecision(), ids.last)
+            state.tasks = []
+            state.assets.removeLast(71)
+            state.batches[0].photos.removeLast(71)
+        }
+        let last = try LocalLibrary(url: url)
+        try equal(last.state.assets.count, 64)
+        try equal(last.state.batches.first?.photos, Array(batch.photos.prefix(64)))
+        try expect(last.state.tasks.isEmpty)
+        try expect(store.load([LocalAsset].self, id: "assets-1") == nil)
+        try throwsError {
+            _ = try PhotoSearch.randomCombination(candidates: s.assets, requirements: [.init(), .init(), .init(), .init(subject: "缺失")], cells: Array(repeating: .init(), count: 4))
+        }
+    }
     static func transaction() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -147,7 +181,16 @@ enum LocalLibraryTests {
         let batch = lib.state.batches[0], ids = Array(batch.photos.prefix(100).map(\.assetID))
         try lib.transaction { try $0.decide(batchID: batch.id, ids: ids, round: .coarse, decision: .keep, focusID: ids.first) }
         let reopened = try LocalLibrary(url: url); try equal(reopened.state.assets.count, 3000); try equal(reopened.state.tasks.count, 100)
-        print("3000-record SQLite creation + 100 decisions + reopen: \(String(format: "%.3f", Date().timeIntervalSince(start)))s")
+        let elapsed = Date().timeIntervalSince(start)
+        let singleStart = Date()
+        for id in ids {
+            try lib.transaction { try $0.decide(batchID: batch.id, ids: [id], round: .fine, decision: .keep, focusID: id) }
+        }
+        let duration = Date().timeIntervalSince(singleStart)
+        let verified = try LocalLibrary(url: url)
+        try equal(verified.state.batches[0].photos.filter(\.finalist).count, 100)
+        print("3000 records, 100 separately persisted fine decisions: \(duration)s")
+        print("3000-record SQLite creation + 100 decisions + reopen: \(String(format: "%.3f", elapsed))s")
     }
 
 }
