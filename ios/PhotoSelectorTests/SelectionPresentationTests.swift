@@ -69,6 +69,16 @@ final class SelectionPresentationTests: XCTestCase {
         XCTAssertNil(SelectionPresentation.nextUnvisitedID(in: queue, after: "c", visited: ["a", "b", "c"]))
     }
 
+    func testGroupsAndBadgesFollowFilteredCaptureOrder() {
+        let photos = ["b", "z", "a", "x"].map(asset)
+        let groups = SelectionPresentation.scopedGroups(photos.map(\.id), groups: [["a", "removed", "b"], ["z", "hidden"]])
+        XCTAssertEqual(groups, [["b", "a"]])
+        let lookup = Dictionary(uniqueKeysWithValues: photos.map { ($0.id, $0) })
+        let labels = SelectionPresentation.badges(groups: groups, lookup: lookup)
+        XCTAssertEqual(labels, ["a": "相似 2", "b": "相似 2"])
+        XCTAssertEqual(SelectionPresentation.immersiveOrder(photos.map(\.id), groups: groups), ["b", "a", "z", "x"])
+    }
+
     private func asset(_ id: String) -> LocalAsset {
         var value = LocalAsset(source: .owned, sourceID: id, name: "\(id).jpg")
         value.id = id

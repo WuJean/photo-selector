@@ -7,35 +7,73 @@ struct BatchListView: View {
     @EnvironmentObject var model: AppModel
     @State private var name = ""
     @State private var create = false
+    @State private var destination: String?
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                GlassSectionHeader(title: "从一次拍摄开始", subtitle: "导入相册或存储卡，留下值得珍藏的画面。", symbol: "camera.aperture")
+            LazyVStack(alignment: .leading, spacing: 14) {
                 Button { create = true } label: {
-                    Label("新建导入批次", systemImage: "plus").font(.headline).frame(maxWidth: .infinity, minHeight: 52)
-                }.buttonStyle(.borderedProminent).foregroundStyle(PhotoPalette.onAccent).tint(PhotoPalette.accent)
-                if model.state.batches.isEmpty {
-                    GuidedEmptyState(title: "照片还在相册里？", message: "先为这次拍摄起个名字，再选择照片范围。你的原片会保留在原处。", symbol: "photo.stack")
+                    HStack(spacing: 14) {
+                        Image(systemName: "plus").font(.title2.weight(.medium))
+                            .frame(width: 46, height: 46).background(.white.opacity(0.18), in: Circle())
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("新建选片").font(.headline)
+                            Text("从相册、文件或存储卡开始").font(.subheadline).opacity(0.85)
+                        }
+                        Spacer()
+                    }.padding(18).foregroundStyle(PhotoPalette.onAccent)
+                        .background(PhotoPalette.accent.gradient, in: RoundedRectangle(cornerRadius: 24))
+                }.buttonStyle(.plain)
+                if !model.state.batches.isEmpty {
+                    Text("最近的拍摄").font(.headline).padding(.top, 8)
                 }
                 ForEach(model.state.batches.reversed()) { batch in
                     NavigationLink { BatchView(batchID: batch.id) } label: {
-                        HStack(spacing: 14) {
-                            Image(systemName: "rectangle.stack").font(.title2).foregroundStyle(PhotoPalette.accent)
-                                .frame(width: 52, height: 60).background(PhotoPalette.accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(batch.name).font(.headline).foregroundStyle(.primary)
-                                Text("\(batch.photos.count) 张 · 已初筛 \(batch.photos.filter { $0.coarse != .unseen }.count) 张").font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        }.padding(16).photoGlass()
+                        BatchResumeCard(batch: batch)
                     }.buttonStyle(.plain)
                 }
-            }.padding(20).frame(maxWidth: 760).frame(maxWidth: .infinity)
+            }.padding(16).frame(maxWidth: 760).frame(maxWidth: .infinity)
         }.photoBackdrop().navigationTitle("导入与选片")
-            .alert("新建批次", isPresented: $create) { TextField("旅行名称", text: $name); Button("创建") { model.perform { _ = try model.createBatch(name); name = "" } }; Button("取消", role: .cancel) {} }
+            .navigationDestination(item: $destination) { BatchView(batchID: $0) }
+            .alert("新建选片", isPresented: $create) {
+                TextField("拍摄名称", text: $name)
+                Button("创建") { model.perform { destination = try model.createBatch(name); name = "" } }
+                Button("取消", role: .cancel) { name = "" }
+            }
     }
 }
+
+private struct BatchResumeCard: View {
+    @EnvironmentObject var model: AppModel
+    let batch: ImportBatch
+    var body: some View {
+        let coarse = batch.photos.filter { $0.coarse == .unseen }.count
+        let fine = batch.photos.filter { $0.admitted && $0.fine == .unseen }.count
+        let total = batch.photos.count
+        let eligible = batch.photos.filter(\.admitted).count
+        let cover = batch.photos.first(where: { $0.coarse != .reject }) ?? batch.photos.first
+        HStack(spacing: 16) {
+            Group {
+                if let cover, let photo = model.assetByID[cover.assetID] {
+                    AssetImage(asset: photo, size: 320, fill: true, aspect: 1)
+                } else {
+                    Image(systemName: "photo.stack").font(.title2).foregroundStyle(PhotoPalette.accent)
+                }
+            }.frame(width: 78, height: 78).background(.quaternary).clipShape(RoundedRectangle(cornerRadius: 14))
+            VStack(alignment: .leading, spacing: 7) {
+                Text(batch.name).font(.headline).lineLimit(1)
+                Text(total == 0 ? "等待导入" : coarse > 0 ? "粗筛还剩 \(coarse) 张" : fine > 0 ? "精筛还剩 \(fine) 张" : "已选出 \(batch.photos.filter(\.finalist).count) 张")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                if total > 0 {
+                    ProgressView(value: Double(total + eligible - coarse - fine), total: Double(total + eligible))
+                        .tint(PhotoPalette.accent)
+                }
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+        }.padding(12).photoGlass(cornerRadius: 22)
+    }
+}
+
 struct BatchView: View {
     @EnvironmentObject var model: AppModel
     let batchID: String
@@ -54,10 +92,15 @@ struct BatchView: View {
     @State private var reconnecting = false
     @State private var showFilters = false
     @State private var collapsed = true
+    @State private var restoredStage = false
+    @AppStorage("selection.dense") private var dense = false
     var batch: ImportBatch? { model.state.batches.first { $0.id == batchID } }
     private var stagePhotos: [LocalAsset] {
-        let ids = Set((batch?.photos ?? []).filter { row in round == .coarse ? (reviewed ? row.coarse != .unseen : row.coarse == .unseen) : (row.admitted && (reviewed ? row.fine != .unseen : row.fine == .unseen)) }.map(\.assetID))
-        return model.state.assets.filter { ids.contains($0.id) }
+        (batch?.photos ?? []).compactMap { row in
+            let visible = round == .coarse ? (reviewed ? row.coarse != .unseen : row.coarse == .unseen)
+                : (row.admitted && (reviewed ? row.fine != .unseen : row.fine == .unseen))
+            return visible ? model.assetByID[row.assetID] : nil
+        }
     }
     var photos: [LocalAsset] {
         SelectionFilters.filter(
@@ -84,24 +127,23 @@ struct BatchView: View {
     private var emptyStateTitle: String {
         hasActiveFilters ? "没有匹配的照片" : "当前范围已完成"
     }
-    private var emptyStateMessage: String {
-        if hasActiveFilters { return "试试其他关键词，或清除筛选条件。" }
-        return round == .coarse ? "切换到精筛继续挑选，或导入更多照片。" : "精筛保留的照片可以加入作品集。"
-    }
     private var emptyStateSymbol: String {
         hasActiveFilters ? "magnifyingglass" : "checkmark.seal"
-    }
-    var displayed: [LocalAsset] {
-        guard collapsed else { return photos }
-        let ids = Set(photos.map(\.id)); let hidden = Set(model.groups.flatMap { $0.filter { ids.contains($0) }.dropFirst() })
-        return photos.filter { !hidden.contains($0.id) }
     }
     var body: some View {
         mainContent
             .photoBackdrop()
             .navigationTitle(batch?.name ?? "选片")
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                guard !restoredStage, let batch else { return }
+                restoredStage = true
+                if !batch.photos.contains(where: { $0.coarse == .unseen }), batch.photos.contains(where: { $0.admitted }) {
+                    if batch.photos.contains(where: { $0.admitted && $0.fine == .unseen }) { round = .fine }
+                }
+            }
             .toolbar { ToolbarItem(placement: .primaryAction) { batchMenu } }
-            .onChange(of: query) { _, _ in selected.removeAll() }.onChange(of: round) { _, _ in selected.removeAll() }
+            .onChange(of: query) { _, _ in selected.removeAll() }.onChange(of: round) { _, _ in selected.removeAll(); multi = false; reviewed = false }
             .onChange(of: tags) { _, _ in selected.removeAll() }.onChange(of: any) { _, _ in selected.removeAll() }
             .onChange(of: focalClasses) { _, _ in selected.removeAll() }.onChange(of: orientations) { _, _ in selected.removeAll() }
             .onChange(of: collapsed) { _, _ in selected.removeAll() }
@@ -116,15 +158,74 @@ struct BatchView: View {
     }
 
     private var mainContent: some View {
-        VStack(spacing: 0) {
-            phasePicker
-            selectionToolbar
-            ScrollView {
-                importPrompt
-                photoGrid
+        let items = photos
+        let groups = SelectionPresentation.scopedGroups(items.map(\.id), groups: model.groups)
+        let hidden = collapsed ? Set(groups.flatMap { $0.dropFirst() }) : []
+        let visible = items.filter { !hidden.contains($0.id) }
+        return GeometryReader { geometry in
+            if geometry.duoPanes != nil, batch?.photos.isEmpty == false {
+                DuoWorkspace {
+                    gridContents(items, groups: groups, visible: visible)
+                } secondary: {
+                    VStack(spacing: 6) {
+                        phasePicker
+                        selectionToolbar
+                        if let first = visible.first {
+                            let focus = visible.first { $0.id == model.focusedID } ?? first
+                            Button { handlePhotoTap(focus) } label: {
+                                AssetImage(asset: focus, size: 900)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("打开当前照片")
+                            Text(focus.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        batchDecisionDock
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .photoGlass(cornerRadius: 24).padding(8)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("duo-grid-tools")
+                }
+            } else {
+                VStack(spacing: 0) {
+                    if batch?.photos.isEmpty == false {
+                        phasePicker
+                        selectionToolbar
+                    }
+                    gridContents(items, groups: groups, visible: visible)
+                    batchDecisionDock
+                }
+            }
+        }
+        .onChange(of: visible.map(\.id)) { _, ids in
+            if !selected.isEmpty { selected.formIntersection(ids) }
+        }
+    }
+
+    private func gridContents(_ items: [LocalAsset], groups: [[String]], visible: [LocalAsset]) -> some View {
+        ScrollView {
+            importPrompt
+            if !items.isEmpty {
+                HStack {
+                    Text(multi ? "已选 \(selected.count) 张" : "\(items.count) 张" + (groups.isEmpty ? "" : " · \(groups.count) 组相似"))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Spacer()
+                    if multi {
+                        Button(selected.count == visible.count ? "取消全选" : "全选可见") {
+                            selected = selected.count == visible.count ? [] : Set(visible.map(\.id))
+                        }
+                    } else if let first = items.first {
+                        Button { handlePhotoTap(first) } label: {
+                            Label("开始选片", systemImage: "play.fill")
+                        }
+                    }
+                }.font(.subheadline.weight(.semibold)).padding(.horizontal, 14).frame(minHeight: 40)
+                photoGrid(visible, groups: groups)
+            } else if batch?.photos.isEmpty == false {
                 filteredEmptyState
             }
-            batchDecisionDock
         }
     }
 
@@ -134,7 +235,7 @@ struct BatchView: View {
             Text("精筛").tag(SelectionRound.fine)
         }
         .pickerStyle(.segmented)
-        .padding()
+        .padding(.horizontal, 14).padding(.vertical, 8)
     }
 
     private var selectionToolbar: some View {
@@ -152,9 +253,9 @@ struct BatchView: View {
             }
         }
         .font(.subheadline.weight(.medium))
-        .buttonStyle(.bordered)
+        .buttonStyle(.borderless)
         .tint(PhotoPalette.accent)
-        .padding(.horizontal)
+        .frame(minHeight: 40).padding(.horizontal, 16)
     }
 
     private var filterButtonTitle: String {
@@ -163,8 +264,11 @@ struct BatchView: View {
 
     @ViewBuilder private var importPrompt: some View {
         if batch?.photos.isEmpty == true {
-            VStack(spacing: 20) {
-                GuidedEmptyState(title: "把照片带进来", message: "按时间读取相册，或从存储卡和文件夹导入。", symbol: "photo.badge.plus")
+            VStack(spacing: 14) {
+                Image(systemName: "rectangle.stack.badge.plus")
+                    .font(.system(size: 42, weight: .light)).foregroundStyle(PhotoPalette.accent)
+                    .frame(height: 64)
+                Text("选择照片来源").font(.title2.bold())
                 Button { importSheet = true } label: {
                     Label("从相册读取", systemImage: "photo.on.rectangle")
                         .frame(maxWidth: .infinity, minHeight: 52)
@@ -181,30 +285,39 @@ struct BatchView: View {
                 .buttonStyle(.bordered)
             }
             .tint(PhotoPalette.accent)
-            .padding(20)
+            .padding(20).frame(maxWidth: 480)
         }
     }
 
-    private var photoGrid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 8)], spacing: 10) {
-            ForEach(displayed) { asset in
-                SelectionPhotoCard(
-                    asset: asset,
-                    similarityLabel: groupLabel(for: asset),
-                    isSelected: selected.contains(asset.id),
-                    onTap: { handlePhotoTap(asset) },
-                    onLongPress: { handlePhotoLongPress(asset) }
-                )
+    private func photoGrid(_ items: [LocalAsset], groups: [[String]]) -> some View {
+        let labels = SelectionPresentation.badges(groups: groups, lookup: model.assetByID)
+        let decisions = Dictionary((batch?.photos ?? []).map { ($0.assetID, round == .coarse ? $0.coarse : $0.fine) }, uniquingKeysWith: { first, _ in first })
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: dense ? 96 : 148), spacing: 5)], spacing: 6) {
+            ForEach(items) { asset in
+                SelectionPhotoCard(asset: asset, similarityLabel: labels[asset.id],
+                    decision: decisions[asset.id] ?? .unseen, showLabels: round == .fine && !dense,
+                    isSelected: selected.contains(asset.id), choosing: multi,
+                    onTap: { handlePhotoTap(asset) }, onLongPress: { handlePhotoLongPress(asset) })
             }
-        }
-        .padding()
+        }.padding(.horizontal, 6).padding(.bottom)
     }
 
-    @ViewBuilder private var filteredEmptyState: some View {
-        if photos.isEmpty && batch?.photos.isEmpty == false {
-            GuidedEmptyState(title: emptyStateTitle, message: emptyStateMessage, symbol: emptyStateSymbol)
-                .padding()
-        }
+    private var filteredEmptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: emptyStateSymbol).font(.largeTitle).foregroundStyle(PhotoPalette.accent)
+            Text(hasActiveFilters ? emptyStateTitle : reviewed ? "还没有已处理的照片" : emptyStateTitle).font(.headline)
+            if hasActiveFilters {
+                Button("清除筛选条件") { tags.removeAll(); query = ""; focalClasses.removeAll(); orientations.removeAll() }
+            } else if reviewed {
+                Button("返回待处理") { reviewed = false }
+            } else if round == .coarse && batch?.photos.contains(where: { $0.admitted }) == true {
+                Button("进入精筛") { round = .fine }
+            } else if round == .fine && batch?.photos.contains(where: { $0.finalist }) == true {
+                NavigationLink("整理入选照片") { PortfolioListView(selectedTab: 1) }
+            } else {
+                Button("回看已处理照片") { reviewed = true }
+            }
+        }.padding(32).frame(maxWidth: .infinity).buttonStyle(.bordered)
     }
 
     @ViewBuilder private var batchDecisionDock: some View {
@@ -222,6 +335,7 @@ struct BatchView: View {
         Menu {
             Button("从相册读取", systemImage: "photo.on.rectangle") { importSheet = true }
             Button("存储卡／文件夹", systemImage: "folder") { reconnecting = false; fileImporter = true }
+            Button(dense ? "大图网格" : "紧凑网格", systemImage: dense ? "square.grid.2x2" : "square.grid.3x3") { dense.toggle() }
             Button(collapsed ? "全部展开" : "全部叠放") { collapsed.toggle() }
             Button("撤销上次决定", systemImage: "arrow.uturn.backward") { model.undo() }
             Button("重新连接来源文件夹") { reconnecting = true; fileImporter = true }
@@ -293,80 +407,51 @@ struct BatchView: View {
         }
     }
 
-    private func groupLabel(for asset: LocalAsset) -> String? {
-        SelectionPresentation.badge(for: asset.id, groups: model.groups, assets: model.state.assets)
-    }
 }
 
 private struct SelectionPhotoCard: View {
     let asset: LocalAsset
     let similarityLabel: String?
+    let decision: Decision
+    let showLabels: Bool
     let isSelected: Bool
+    let choosing: Bool
     let onTap: () -> Void
     let onLongPress: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            preview
-            titleRow
-            analysisLabels
+        VStack(alignment: .leading, spacing: 4) {
+            AssetImage(asset: asset, size: 480, fill: true, aspect: 1)
+                .overlay(alignment: .bottomLeading) {
+                    if let similarityLabel {
+                        Label(similarityLabel, systemImage: "square.stack.fill")
+                            .font(.caption2.bold()).padding(.horizontal, 8).padding(.vertical, 5)
+                            .foregroundStyle(.white).background(.black.opacity(0.56), in: Capsule())
+                            .padding(6).accessibilityIdentifier("similarity-label-\(asset.id)")
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if choosing || decision != .unseen {
+                        Image(systemName: choosing ? (isSelected ? "checkmark.circle.fill" : "circle") :
+                            decision == .keep ? "checkmark" : decision == .reject ? "xmark" : "bookmark.fill")
+                            .font(.subheadline.bold()).foregroundStyle(.white).frame(width: 30, height: 30)
+                            .background(isSelected ? PhotoPalette.accent : Color.black.opacity(0.48), in: Circle()).padding(6)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(isSelected ? PhotoPalette.accent : .clear, lineWidth: 3) }
+            if showLabels, let analysis = asset.analysis {
+                Text(analysis.labels.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4).padding(.bottom, 5)
+            }
         }
-        .padding(10)
-        .photoGlass(cornerRadius: 22)
-        .overlay { groupOutline }
         .accessibilityElement(children: .combine)
+        .accessibilityLabel([asset.name, similarityLabel].compactMap { $0 }.joined(separator: "，"))
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("photo-card-" + asset.id)
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
         .onLongPressGesture(perform: onLongPress)
-    }
-
-    private var preview: some View {
-        AssetImage(asset: asset, size: 480, fill: true, aspect: 1)
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(alignment: .topTrailing) { selectionMarker }
-    }
-
-    @ViewBuilder private var selectionMarker: some View {
-        if isSelected {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.title)
-                .foregroundStyle(.orange)
-                .padding(5)
-        }
-    }
-
-    private var titleRow: some View {
-        HStack {
-            Text(asset.name).lineLimit(1).font(.caption)
-            Spacer(minLength: 2)
-            if let similarityLabel {
-                Text(similarityLabel)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(PhotoPalette.peach)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .accessibilityIdentifier("similarity-label-\(asset.id)")
-            }
-        }
-    }
-
-    @ViewBuilder private var analysisLabels: some View {
-        if let analysis = asset.analysis {
-            Text(analysis.labels.joined(separator: " · "))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    @ViewBuilder private var groupOutline: some View {
-        if similarityLabel != nil {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(PhotoPalette.peach.opacity(0.48), lineWidth: 1.2)
-                .allowsHitTesting(false)
-        }
     }
 }
 
@@ -378,54 +463,96 @@ struct AlbumImportView: View {
     @State private var end = Date()
     @State private var albums: [(String, String)] = []
     @State private var album = ""
-    @State private var count = 0
-    @State private var limited = false
+    @State private var count: Int?
+    @State private var status: PHAuthorizationStatus = .notDetermined
     @State private var rangePicker = false
     @State private var rangePhotos: [LocalAsset] = []
+    @State private var notice = ""
+    private var request: PhotoRangeRequest {
+        PhotoRangeRequest(start: Calendar.current.startOfDay(for: start), end: endExclusive, albumID: album.isEmpty ? nil : album)
+    }
+    private var endExclusive: Date { Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: max(start, end)))! }
+    private var authorized: Bool { status == .authorized || status == .limited }
     var body: some View {
         Form {
-            Section("相册范围") {
-                Picker("相册", selection: $album) { Text("全部已授权照片").tag(""); ForEach(albums, id: \.0) { Text($0.1).tag($0.0) } }
-                DatePicker("开始日期", selection: $start, displayedComponents: .date)
-                DatePicker("结束日期", selection: $end, in: start..., displayedComponents: .date)
-                HStack { Button("最近一周") { start = Calendar.current.date(byAdding: .day, value: -7, to: Date())! }; Button("最近一个月") { start = Calendar.current.date(byAdding: .month, value: -1, to: Date())! } }
-                Text("范围内 \(count) 张静态照片")
-                if limited { Text("仅能读取系统授权的照片。可在系统设置中调整授权。").font(.caption); Button("打开系统设置") { UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!) } }
+            if authorized {
+                Section {
+                    Picker("相册", selection: $album) { Text("全部已授权照片").tag(""); ForEach(albums, id: \.0) { Text($0.1).tag($0.0) } }
+                    HStack {
+                        ForEach([1, 7, 30], id: \.self) { days in
+                            Button(days == 1 ? "今天" : "近 \(days) 天") {
+                                end = Date()
+                                start = Calendar.current.date(byAdding: .day, value: 1 - days, to: end)!
+                            }.buttonStyle(.bordered).frame(maxWidth: .infinity)
+                        }
+                    }
+                    DatePicker("开始", selection: $start, in: ...Date(), displayedComponents: .date)
+                    DatePicker("结束", selection: $end, in: Calendar.current.startOfDay(for: start)..., displayedComponents: .date)
+                }
+                Section {
+                    Button {
+                        importRange(nil)
+                    } label: {
+                        Label(count.map { "读取全部 \($0) 张" } ?? "正在统计", systemImage: "photo.stack")
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                    }.buttonStyle(.borderedProminent).foregroundStyle(PhotoPalette.onAccent)
+                    Button("预览并选择范围内的照片") { rangePicker = true }
+                } footer: {
+                    Text("只连接相册。iCloud 照片优先显示缩略图。")
+                }.disabled(model.busy || (count ?? 0) == 0)
+                Toggle("允许从 iCloud 下载原片", isOn: $model.allowCloudDownload)
+                if !notice.isEmpty { Text(notice).foregroundStyle(.secondary) }
             }
-            Button("预览并选择范围内的照片") { loadRange(); rangePicker = true }.disabled(count == 0)
-            Toggle("允许从 iCloud 下载原片", isOn: $model.allowCloudDownload)
-            Section {
-                Button("读取整个范围") { Task { await model.importPhotos(start: Calendar.current.startOfDay(for: start), end: endExclusive, albumID: album.isEmpty ? nil : album, batchID: batchID); dismiss() } }
-                    .disabled(model.busy || count == 0)
-            } footer: {
-                Text("按拍摄时间读取范围内的全部照片；原片仍保留在系统相册。")
-                    .font(.caption).foregroundStyle(.secondary)
+            if status == .limited || status == .denied || status == .restricted {
+                Section {
+                    Text(status == .limited ? "目前只能使用部分照片" : "请允许访问照片，或返回后从文件导入")
+                    Button("打开系统设置") { UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!) }
+                }
             }
-        }.scrollContentBackground(.hidden).photoBackdrop().sheet(isPresented: $rangePicker) { NavigationStack { PhotoRangePicker(assets: rangePhotos) { ids in
-            Task { await model.importPhotos(start: Calendar.current.startOfDay(for: start), end: endExclusive, albumID: album.isEmpty ? nil : album, batchID: batchID, selectedIDs: ids); rangePicker = false; dismiss() }
-        } } }
+        }
+        .scrollContentBackground(.hidden).photoBackdrop()
         .navigationTitle("从相册读取").toolbar { Button("取消") { dismiss() } }
-            .task { let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite); limited = status == .limited
-                let fetched = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
-                fetched.enumerateObjects { value, _, _ in albums.append((value.localIdentifier, value.localizedTitle ?? "相册")) }; updateCount()
-            }.onChange(of: start) { _, _ in updateCount() }.onChange(of: end) { _, _ in updateCount() }.onChange(of: album) { _, _ in updateCount() }
-    }
-    var endExclusive: Date { Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: end))! }
-    func loadRange() {
-        let options = PHFetchOptions(); options.predicate = NSPredicate(format: "mediaType == %d AND creationDate >= %@ AND creationDate < %@", PHAssetMediaType.image.rawValue, Calendar.current.startOfDay(for: start) as NSDate, endExclusive as NSDate)
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-        let result: PHFetchResult<PHAsset>
-        if let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [album], options: nil).firstObject { result = PHAsset.fetchAssets(in: collection, options: options) }
-        else { result = PHAsset.fetchAssets(with: options) }
-        rangePhotos = (0..<result.count).map { index in
-            let photo = result.object(at: index); var item = LocalAsset(source: .photos, sourceID: photo.localIdentifier, name: "照片 \(index + 1)")
-            item.id = photo.localIdentifier; item.takenAt = photo.creationDate; return item
+        .sheet(isPresented: $rangePicker) {
+            NavigationStack {
+                PhotoRangePicker(assets: rangePhotos) { ids in importRange(ids) }
+                    .overlay { if rangePhotos.isEmpty { ProgressView() } }
+                    .task {
+                        rangePhotos = []
+                        do {
+                            for try await chunk in request.references(preview: true) {
+                                try Task.checkCancellation()
+                                rangePhotos += chunk
+                            }
+                            if rangePhotos.isEmpty && !Task.isCancelled { rangePicker = false; notice = "没有可用照片" }
+                        } catch {
+                            if !Task.isCancelled { notice = error.localizedDescription; rangePicker = false }
+                        }
+                    }
+            }
+        }
+        .task {
+            status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            guard authorized else { return }
+            let fetched = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+            fetched.enumerateObjects { value, _, _ in albums.append((value.localIdentifier, value.localizedTitle ?? "相册")) }
+        }
+        .onChange(of: start) { if start > end { end = start } }
+        .task(id: requestKey) {
+            guard authorized else { return }
+            count = nil; notice = ""
+            do {
+                let total = try await request.count()
+                try Task.checkCancellation()
+                count = total
+            } catch { if !Task.isCancelled { notice = error.localizedDescription } }
         }
     }
-    func updateCount() {
-        let options = PHFetchOptions(); options.predicate = NSPredicate(format: "mediaType == %d AND creationDate >= %@ AND creationDate < %@", PHAssetMediaType.image.rawValue, Calendar.current.startOfDay(for: start) as NSDate, endExclusive as NSDate)
-        if let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [album], options: nil).firstObject { count = PHAsset.fetchAssets(in: collection, options: options).count }
-        else { count = PHAsset.fetchAssets(with: options).count }
+    private var requestKey: String { "\(status.rawValue)-\(album)-\(start.timeIntervalSince1970)-\(end.timeIntervalSince1970)" }
+    private func importRange(_ ids: Set<String>?) {
+        let range = request
+        rangePicker = false
+        dismiss()
+        Task { await model.importPhotos(start: range.start, end: range.end, albumID: range.albumID, batchID: batchID, selectedIDs: ids) }
     }
 }
 /// Small, pure presentation rules for similar-photo selection. Keeping the
@@ -434,21 +561,38 @@ struct AlbumImportView: View {
 enum SelectionPresentation {
     static func activeGroup(for assetID: String, in photoIDs: [String], groups: [[String]]) -> [String] {
         guard let group = groups.first(where: { $0.contains(assetID) && $0.count > 1 }) else { return [] }
-        return photoIDs.filter(group.contains)
+        let members = Set(group)
+        return photoIDs.filter { members.contains($0) }
+    }
+
+    static func scopedGroups(_ photoIDs: [String], groups: [[String]]) -> [[String]] {
+        let positions = Dictionary(photoIDs.enumerated().map { ($1, $0) }, uniquingKeysWith: min)
+        return groups.compactMap { group in
+            guard group.count > 1 else { return nil }
+            let members = group.compactMap { positions[$0] }.sorted().map { photoIDs[$0] }
+            return members.count > 1 ? members : nil
+        }
+    }
+
+    static func badges(groups: [[String]], lookup: [String: LocalAsset]) -> [String: String] {
+        var labels: [String: String] = [:]
+        for group in groups {
+            let counts = Dictionary(group.compactMap { lookup[$0]?.digest }.map { ($0, 1) }, uniquingKeysWith: +)
+            for id in group {
+                let count = lookup[id]?.digest.flatMap { counts[$0] } ?? 0
+                labels[id] = count > 1 ? "重复 \(count)" : "相似 \(group.count)"
+            }
+        }
+        return labels
     }
 
     static func immersiveOrder(_ photoIDs: [String], groups: [[String]]) -> [String] {
-        var result: [String] = []
+        let scoped = scopedGroups(photoIDs, groups: groups)
+        let byFirst = Dictionary(scoped.map { ($0[0], $0) }, uniquingKeysWith: { first, _ in first })
         var visited = Set<String>()
+        var result = [String]()
         for id in photoIDs where !visited.contains(id) {
-            let members = activeGroup(for: id, in: photoIDs, groups: groups)
-            if members.count > 1 {
-                result.append(contentsOf: members)
-                visited.formUnion(members)
-            } else {
-                result.append(id)
-                visited.insert(id)
-            }
+            for member in byFirst[id] ?? [id] where visited.insert(member).inserted { result.append(member) }
         }
         return result
     }
@@ -591,17 +735,16 @@ struct DecisionButtons: View {
         }
     }
     @ViewBuilder private var buttons: some View {
-        if round == .coarse { decision("待定", .pending, .yellow) }
-        decision("保留", .keep, .green); decision("不要", .reject, .red)
+        if round == .coarse { decision("待定", .pending) }
+        decision("保留", .keep); decision("不要", .reject)
     }
-    func decision(_ name: String, _ value: Decision, _ color: Color) -> some View {
+    func decision(_ name: String, _ value: Decision) -> some View {
         Button { action(value) } label: {
             Label(name, systemImage: value == .keep ? "checkmark" : value == .reject ? "xmark" : "bookmark")
                 .font(.headline.weight(.semibold))
-                .foregroundStyle(color)
+                .foregroundStyle(value == .keep ? PhotoPalette.onAccent : Color.primary)
                 .frame(minWidth: 76, maxWidth: .infinity, minHeight: 56)
-                .background(color.opacity(0.16), in: Capsule())
-                .overlay(Capsule().strokeBorder(color.opacity(0.26), lineWidth: 1))
+                .background(value == .keep ? PhotoPalette.accent : Color.primary.opacity(0.075), in: Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(name)
@@ -621,6 +764,9 @@ private struct ImmersiveControlLayer: View {
     let onToggleOriginal: () -> Void
     let onShare: () -> Void
     let onDecision: (Decision) -> Void
+    let strip: [LocalAsset]
+    let focusID: String?
+    let onFocus: (String) -> Void
 
     var body: some View {
         GeometryReader { proxy in
@@ -635,6 +781,14 @@ private struct ImmersiveControlLayer: View {
                             .padding(.top, insets.top + 8)
                             .frame(maxWidth: min(620, max(0, region.width - 90)))
                             .frame(maxWidth: .infinity)
+                    }
+                    .overlay {
+                        if proxy.duoPanes != nil, !finished {
+                            previewStrip(in: region.size)
+                                .padding(.leading, 72)
+                                .padding(.trailing, 12)
+                                .padding(.bottom, region.height > 350 ? 48 : 26)
+                        }
                     }
                     .overlay(alignment: .leading) {
                         sideRail
@@ -681,14 +835,52 @@ private struct ImmersiveControlLayer: View {
         }
     }
 
+    @ViewBuilder private func previewStrip(in size: CGSize) -> some View {
+        let short = size.height < 350
+        let photo = strip.first { $0.id == focusID }
+        let metadata = [photo?.camera, photo?.equivalentFocalLength.map { "\(Int($0)) mm" },
+                        photo?.takenAt?.formatted(date: .abbreviated, time: .shortened)].compactMap { $0 }.joined(separator: " · ")
+        if size.height >= 265 {
+            VStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    ForEach(strip) { asset in
+                        Button { onFocus(asset.id) } label: {
+                            Color.clear.overlay {
+                                AssetImage(asset: asset, size: 480, fill: true)
+                                    .allowsHitTesting(false)
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12)
+                                .strokeBorder(asset.id == focusID ? PhotoPalette.accent : .white.opacity(0.2),
+                                              lineWidth: asset.id == focusID ? 3 : 1))
+                            .opacity(asset.id == focusID ? 1 : 0.76)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("切换到" + asset.name)
+                        .accessibilityAddTraits(asset.id == focusID ? .isSelected : [])
+                    }
+                }
+                .frame(maxWidth: min(470, CGFloat(strip.count) * 142), maxHeight: min(148, size.height * (short ? 0.20 : 0.26)))
+                if !short && !metadata.isEmpty {
+                    Text(metadata).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                if size.height >= 480, let description = photo?.analysis?.description, !description.isEmpty {
+                    Text(description).font(.callout).lineLimit(3).frame(maxWidth: 345, alignment: .leading)
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("duo-selection-strip")
+        }
+    }
+
     private var photoHeading: some View {
         VStack(spacing: 3) {
             Text(position).monospacedDigit().font(.caption.weight(.medium))
             Text(photoName).font(.caption).lineLimit(1).accessibilityIdentifier("current-photo")
         }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 14).padding(.vertical, 8)
-        .photoGlass(cornerRadius: 20)
+        .padding(.horizontal, 14).padding(.vertical, 7)
+        .background(.black.opacity(0.36), in: Capsule())
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -726,27 +918,7 @@ private struct ImmersiveControlLayer: View {
     }
 
     private func controlRegion(in proxy: GeometryProxy) -> CGRect {
-        let bounds = CGRect(origin: .zero, size: proxy.size)
-        #if compiler(>=6.4)
-        if #available(iOS 27.1, *) {
-            guard let division = proxy.reservedRegions(kind: .division)
-                .filter(\.isActive)
-                .max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else { return bounds }
-            let fold = division.frame.intersection(bounds)
-            guard !fold.isNull, !fold.isEmpty else { return bounds }
-
-            if fold.width < fold.height {
-                let leading = CGRect(x: bounds.minX, y: bounds.minY, width: max(0, fold.minX - bounds.minX), height: bounds.height)
-                let trailing = CGRect(x: fold.maxX, y: bounds.minY, width: max(0, bounds.maxX - fold.maxX), height: bounds.height)
-                return trailing.width >= leading.width ? trailing : leading
-            }
-
-            let upper = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: max(0, fold.minY - bounds.minY))
-            let lower = CGRect(x: bounds.minX, y: fold.maxY, width: bounds.width, height: max(0, bounds.maxY - fold.maxY))
-            return lower.height >= upper.height ? lower : upper
-        }
-        #endif
-        return bounds
+        proxy.duoPanes?.tools ?? CGRect(origin: .zero, size: proxy.size)
     }
 
     private func reservedInsets(in proxy: GeometryProxy, within region: CGRect) -> (top: CGFloat, bottom: CGFloat) {
@@ -777,6 +949,8 @@ struct ImmersiveView: View {
     let batchID: String?
     let round: SelectionRound
     @State private var index = 0
+    @GestureState private var swipe: CGFloat = 0
+    @State private var magnifying = false
     @State private var scale: CGFloat = 1
     @State private var scaleBase: CGFloat = 1
     @State private var offset = CGSize.zero
@@ -788,11 +962,12 @@ struct ImmersiveView: View {
     let reviewed: Bool
     init(ids: [String], initialID: String, batchID: String?, round: SelectionRound, reviewed: Bool = false) {
         _ids = State(initialValue: ids)
+        _index = State(initialValue: ids.firstIndex(of: initialID) ?? 0)
         self.initialID = initialID; self.batchID = batchID; self.round = round; self.reviewed = reviewed
     }
-    var current: LocalAsset? { ids.indices.contains(index) ? model.state.assets.first { $0.id == ids[index] } : nil }
+    var current: LocalAsset? { ids.indices.contains(index) ? model.assetByID[ids[index]] : nil }
     /// Share of the canvas reserved for the neighbouring photos.
-    private let neighbourShare: CGFloat = 0.10
+    private let neighbourShare: CGFloat = 0.052
     private var hasPrevious: Bool { index > 0 }
     private var hasNext: Bool { index < ids.count - 1 }
     private var currentAspect: CGFloat { current.map { assetAspect($0) } ?? 1 }
@@ -803,6 +978,12 @@ struct ImmersiveView: View {
     private var groupNotice: String? {
         guard let id = current?.id else { return nil }
         return SelectionPresentation.notice(for: id, in: ids, groups: model.groups, assets: model.state.assets)
+    }
+    private var stripAssets: [LocalAsset] {
+        guard let id = current?.id else { return [] }
+        let members = activeGroup
+        return SelectionPresentation.comparisonWindow(members.count > 1 ? members : ids, currentID: id)
+            .compactMap { model.assetByID[$0] }
     }
     var body: some View {
         DuoLayout(hinge: model.hinge, style: .immersive) {
@@ -821,6 +1002,7 @@ struct ImmersiveView: View {
                         index = i
                         if reviewed { visitedReviewIDs.remove(focus) }
                     }
+                    resetZoom()
                     finished = false
                 },
                 onReturn: { dismiss() },
@@ -839,22 +1021,36 @@ struct ImmersiveView: View {
                         if reviewed { visitedReviewIDs.insert(current.id) }
                         if let next { move(to: next) } else { finished = true }
                     }
-                }
+                },
+                strip: stripAssets, focusID: current?.id, onFocus: move(to:)
             )
         } secondary: {
             GeometryReader { geometry in
-                canvas(size: geometry.size)
+                let region = geometry.duoPanes?.photo ?? CGRect(origin: .zero, size: geometry.size)
+                canvas(size: region.size, divided: geometry.duoPanes != nil)
+                    .offset(x: swipe)
+                    .animation(.snappy(duration: 0.18), value: swipe == 0)
                     .accessibilityElement(children: .contain).accessibilityIdentifier("immersive-canvas")
                     .contentShape(Rectangle())
-                    .gesture(MagnifyGesture().onChanged { scale = min(8, max(1, scaleBase * $0.magnification)) }.onEnded { _ in scaleBase = scale; if scale <= 1 { offset = .zero; baseOffset = .zero } })
-                    .simultaneousGesture(DragGesture().onChanged { value in if scale > 1.05 { offset = CGSize(width: baseOffset.width + value.translation.width, height: baseOffset.height + value.translation.height) } }.onEnded { value in
+                    .gesture(MagnifyGesture().onChanged { magnifying = true; scale = min(8, max(1, scaleBase * $0.magnification)) }.onEnded { _ in magnifying = false; scaleBase = scale; if scale <= 1 { offset = .zero; baseOffset = .zero } })
+                    .simultaneousGesture(DragGesture().updating($swipe) { value, state, _ in
+                        guard !magnifying, scale <= 1.05, !finished, abs(value.translation.width) > abs(value.translation.height) * 1.5 else { return }
+                        state = max(-70, min(70, value.translation.width * 0.35))
+                    }.onChanged { value in if scale > 1.05 { offset = CGSize(width: baseOffset.width + value.translation.width, height: baseOffset.height + value.translation.height) } }.onEnded { value in
                         if scale > 1.05 { baseOffset = offset }
-                        else if abs(value.translation.width) > 70 && abs(value.translation.width) > abs(value.translation.height) * 1.5 { move(value.translation.width < 0 ? 1 : -1) }
+                        else if !magnifying && !finished && abs(value.translation.width) > 28 && abs(value.predictedEndTranslation.width) > 65 && abs(value.translation.width) > abs(value.translation.height) * 1.5 { move(value.translation.width < 0 ? 1 : -1) }
                     })
                     .onTapGesture(count: 2) { scale = scale > 1 ? 1 : 2; scaleBase = scale; offset = .zero; baseOffset = .zero }
+                    .position(x: region.midX, y: region.midY)
+                    .onChange(of: region.size) { _, _ in resetZoom() }
             }
         }
-        .background(Color(white: 0.035).ignoresSafeArea())
+        .background {
+            GeometryReader { proxy in
+                blurredBackdrop.frame(width: proxy.size.width, height: proxy.size.height).clipped()
+            }.ignoresSafeArea()
+        }
+        .statusBarHidden(true)
         .preferredColorScheme(.dark)
         .interactiveDismissDisabled()
         .onAppear {
@@ -865,12 +1061,12 @@ struct ImmersiveView: View {
         .sheet(isPresented: Binding(get: { sharing != nil }, set: { if !$0 { sharing = nil } })) { if let sharing { ShareSheet(items: [sharing]) } }
     }
     @ViewBuilder
-    private func canvas(size: CGSize) -> some View {
-        let landscapeOrExpanded = size.width > size.height || model.hinge.posture == .fullyOpen
-        if activeGroup.count > 1 && landscapeOrExpanded {
+    private func canvas(size: CGSize, divided: Bool) -> some View {
+        let landscapeOrExpanded = size.width > size.height || size.width >= 610
+        if !divided && activeGroup.count > 1 && landscapeOrExpanded {
             comparisonCanvas(size: size)
         } else {
-            singlePhotoCanvas(size: size)
+            singlePhotoCanvas(size: size, divided: divided)
         }
     }
 
@@ -880,10 +1076,9 @@ struct ImmersiveView: View {
     private func comparisonCanvas(size: CGSize) -> some View {
         let visibleIDs = SelectionPresentation.comparisonWindow(activeGroup, currentID: current?.id ?? "")
         return ZStack {
-            blurredBackdrop
             HStack(spacing: size.width > 900 ? 16 : 10) {
                 ForEach(visibleIDs, id: \.self) { id in
-                    if let asset = model.state.assets.first(where: { $0.id == id }) {
+                    if let asset = model.assetByID[id] {
                         let selected = id == current?.id
                         if selected {
                             comparisonCard(asset, selected: true)
@@ -937,23 +1132,21 @@ struct ImmersiveView: View {
 
     /// Single-frame mode preserves the whole photograph and uses a softened
     /// copy behind it so portrait images do not leave empty black side bands.
-    private func singlePhotoCanvas(size: CGSize) -> some View {
-        let strip = size.width * neighbourShare
-        let band = size.width - (hasPrevious ? strip : 0) - (hasNext ? strip : 0)
-        let bandCenter = (hasPrevious ? strip : 0) + band / 2
+    private func singlePhotoCanvas(size: CGSize, divided: Bool) -> some View {
+        let strip = divided ? 0 : size.width * neighbourShare
+        let band = size.width - (ids.count > 1 ? 2 * strip : 0)
+        let bandCenter = size.width / 2
         var photoWidth = band
         var photoHeight = photoWidth / currentAspect
         if photoHeight > size.height { photoHeight = size.height; photoWidth = photoHeight * currentAspect }
         return ZStack {
-            blurredBackdrop
-            if hasPrevious { neighbour(delta: -1, width: strip, height: size.height).offset(x: strip / 2 - size.width / 2) }
-            if hasNext { neighbour(delta: 1, width: strip, height: size.height).offset(x: size.width - strip / 2 - size.width / 2) }
+            if !divided && hasPrevious { neighbour(delta: -1, width: strip, height: size.height).offset(x: strip / 2 - size.width / 2) }
+            if !divided && hasNext { neighbour(delta: 1, width: strip, height: size.height).offset(x: size.width - strip / 2 - size.width / 2) }
             if let current {
                 AssetImage(asset: current, size: original ? 6000 : 1600, original: original)
                     .frame(width: photoWidth, height: photoHeight)
                     .scaleEffect(scale)
                     .offset(x: bandCenter - size.width / 2 + offset.width, y: offset.height)
-                    .allowsHitTesting(false)
             }
         }
         .frame(width: size.width, height: size.height)
@@ -963,7 +1156,7 @@ struct ImmersiveView: View {
     @ViewBuilder
     private var blurredBackdrop: some View {
         if let current {
-            AssetImage(asset: current, size: 960, fill: true)
+            AssetImage(asset: current, size: 240, fill: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .scaleEffect(1.12)
                 .blur(radius: 30)
@@ -975,7 +1168,7 @@ struct ImmersiveView: View {
     @ViewBuilder
     private func neighbour(delta: Int, width: CGFloat, height: CGFloat) -> some View {
         let position = index + delta
-        if ids.indices.contains(position), let asset = model.state.assets.first(where: { $0.id == ids[position] }) {
+        if ids.indices.contains(position), let asset = model.assetByID[ids[position]] {
             // Photos from the same group stay sharp, the rest stay blurred.
             let similar = model.groups.contains { $0.contains(ids[index]) && $0.contains(asset.id) }
             AssetImage(asset: asset, size: 480, fill: true)
@@ -996,7 +1189,7 @@ struct ImmersiveView: View {
               let batch = model.state.batches.first(where: { $0.id == batchID }) else { return nil }
         let unresolved = Set(batch.photos.compactMap { photo -> String? in
             let decision = round == .coarse ? photo.coarse : photo.fine
-            return decision == .unseen && ids.contains(photo.assetID) ? photo.assetID : nil
+            return decision == .unseen ? photo.assetID : nil
         })
         return SelectionPresentation.nextUnresolvedID(in: ids, after: currentID, unresolved: unresolved)
     }

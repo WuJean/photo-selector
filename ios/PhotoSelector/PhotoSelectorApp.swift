@@ -106,7 +106,7 @@ struct TaskBar: View {
     @EnvironmentObject var model: AppModel
     var active: [AnalysisTask] { model.state.tasks.filter { $0.status != .complete && $0.status != .cancelled } }
     var body: some View {
-        if !model.progress.isEmpty || !active.isEmpty {
+        if !model.progress.isEmpty || (!active.isEmpty && model.hasAnalysisService) {
             HStack(spacing: 12) {
                 if !model.progress.isEmpty {
                     ProgressView().tint(PhotoPalette.accent)
@@ -119,9 +119,9 @@ struct TaskBar: View {
                         .foregroundStyle(PhotoPalette.accent)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(active.contains(where: { $0.status == .paused }) ? "整理已暂停" : "正在整理照片")
+                        Text(active.contains(where: { $0.status == .running }) ? "正在整理照片" : active.contains(where: { $0.status == .paused }) ? "整理已暂停" : "等待分类")
                             .font(.subheadline.weight(.medium))
-                        Text("分类 \(model.state.tasks.filter { $0.status == .complete }.count)/\(model.state.tasks.count)")
+                        Text("分类 \(model.state.tasks.filter { $0.status == .complete }.count)/\(model.state.tasks.filter { $0.status != .cancelled }.count)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -160,31 +160,42 @@ struct AssetImage: View {
     /// preview is still loading.
     var aspect: CGFloat? = nil
     @State private var image: UIImage?
+    @State private var displayedID: String?
     @State private var failed = false
     @State private var retry = 0
     var body: some View {
         Group {
-            if let image { Image(uiImage: image).resizable().aspectRatio(contentMode: fill ? .fill : .fit) }
-            else if failed { Button { retry += 1 } label: { Label("离线 · 重试", systemImage: "arrow.clockwise") }.font(.caption).frame(maxWidth: .infinity, minHeight: 100) }
-            else { ProgressView().frame(maxWidth: .infinity, minHeight: 100) }
+            if let image, displayedID == asset.id { Image(uiImage: image).resizable().aspectRatio(contentMode: fill ? .fill : .fit) }
+            else if failed { Button { retry += 1 } label: { Label(asset.source == .external ? "检查存储卡 · 重试" : "离线 · 重试", systemImage: "arrow.clockwise") }.font(.caption).frame(maxWidth: .infinity, minHeight: 100) }
+            else { Rectangle().fill(Color.secondary.opacity(0.09)).overlay { ProgressView().controlSize(.small) } }
         }.photoAspect(aspect)
-        .task(id: "\(asset.id)-\(asset.previewPath ?? "")-\(original)-\(size)-\(retry)") {
-            image = nil; failed = false
+        .overlay(alignment: .bottom) {
+            if failed && image != nil && original {
+                Button("原图不可用 · 重试") { retry += 1 }
+                    .font(.caption).padding(8).background(.thinMaterial, in: Capsule())
+            }
+        }
+        .task(id: "\(asset.id)-\(asset.previewPath ?? "")-\(asset.ownedPath ?? "")-\(original)-\(size)-\(retry)") {
+            if displayedID != asset.id { image = nil; displayedID = asset.id }
+            failed = false
             do {
-                if asset.source == .photos && !original {
+                if !original {
                     let images = await model.media.displayImages(asset, maxSize: size)
                     for try await rendition in images {
                         try Task.checkCancellation()
                         image = rendition
                     }
-                    if image == nil { failed = true }
+                    if !Task.isCancelled && image == nil { failed = true }
                 } else {
                     let rendition = try await model.media.image(asset, maxSize: size, original: original, allowNetwork: model.allowCloudDownload)
                     try Task.checkCancellation()
                     image = rendition
                 }
             } catch is CancellationError { }
-            catch { if !Task.isCancelled && image == nil { failed = true } }
+            catch {
+                guard !Task.isCancelled else { return }
+                failed = true
+            }
         }
     }
 }
@@ -206,12 +217,32 @@ struct TimelineView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let expanded = geometry.size.width >= 700 && geometry.size.height >= 400
+            let expanded = geometry.offersTwoColumns
 
             Group {
-                if !portfolios.isEmpty {
+                if portfolios.isEmpty && geometry.duoPanes != nil {
+                    DuoWorkspace {
+                        PhotoStoryIllustration(height: min(210, geometry.size.height * 0.32))
+                            .padding(20).accessibilityHidden(true)
+                    } secondary: {
+                        if let batch = mostRecentBatch {
+                            returningMinimalCard(for: batch).padding(10)
+                        } else {
+                            ViewThatFits(in: .vertical) {
+                                VStack(spacing: 12) {
+                                    onboardingSteps(showsDetails: false)
+                                    startOrganizingButton
+                                }.fixedSize(horizontal: false, vertical: true)
+                                firstRunLandscapeCard
+                                startOrganizingButton
+                            }.padding(10)
+                        }
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("timeline-onboarding")
+                } else if !portfolios.isEmpty {
                     if expanded {
-                        expandedTimeline(in: geometry.size)
+                        expandedTimeline
                     } else {
                         compactTimeline
                     }
@@ -261,8 +292,6 @@ struct TimelineView: View {
 
     private var portfolioTimelineEntries: some View {
         LazyVStack(alignment: .leading, spacing: 20) {
-            GlassSectionHeader(title: "一路收藏的故事", subtitle: "从照片里，重新遇见那些时刻。", symbol: "sparkles")
-                .padding(.bottom, 2)
 
             ForEach(portfolios) { portfolio in
                 NavigationLink { GalleryView(collectionID: portfolio.id) } label: {
@@ -274,16 +303,15 @@ struct TimelineView: View {
         }
     }
 
-    private func expandedTimeline(in size: CGSize) -> some View {
-        HStack(alignment: .top, spacing: 18) {
+    private var expandedTimeline: some View {
+        DuoWorkspace(panelWidth: 420) {
             ScrollView {
                 portfolioTimelineEntries
                     .padding(.horizontal, 14)
                     .padding(.top, 8)
                     .padding(.bottom, 24)
             }
-            .frame(width: min(max(size.width * 0.45, 292), 448), alignment: .top)
-
+        } secondary: {
             if let latest = portfolios.last {
                 FeaturedPortfolioPreview(portfolio: latest)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -691,7 +719,7 @@ private struct FeaturedPortfolioPreview: View {
     let portfolio: Portfolio
 
     private var previewPhotos: [LocalAsset] {
-        Array(portfolio.assetIDs.prefix(4)).compactMap { id in model.state.assets.first { $0.id == id } }
+        portfolio.assetIDs.prefix(4).compactMap { model.assetByID[$0] }
     }
 
     private let photoColumns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
@@ -794,7 +822,7 @@ private struct PortfolioTimelineCard: View {
     private var cover: LocalAsset? {
         let coverID = portfolio.coverID ?? portfolio.assetIDs.first
         guard let coverID else { return nil }
-        return model.state.assets.first { $0.id == coverID }
+        return model.assetByID[coverID]
     }
 
     var body: some View {
@@ -887,8 +915,11 @@ struct GalleryView: View {
     @State private var limit = 40
     @State private var selected: LocalAsset?
     var portfolio: Portfolio? { model.state.portfolios.first { $0.id == collectionID } }
-    var photos: [LocalAsset] { (portfolio?.assetIDs ?? []).compactMap { id in model.state.assets.first { $0.id == id } } }
+    var photos: [LocalAsset] { (portfolio?.assetIDs ?? []).compactMap { model.assetByID[$0] } }
     var body: some View {
+        let ordered = photos
+        let visible = ordered.prefix(limit)
+        let last = visible.last?.id
         ScrollView {
             if let p = portfolio, !p.poem.isEmpty || !p.description.isEmpty || !p.location.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
@@ -908,14 +939,20 @@ struct GalleryView: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 12)
             }
-            WaterfallLayout(minimumColumnWidth: 150, spacing: 8) {
-                ForEach(Array(photos.prefix(limit))) { asset in
-                    AssetImage(asset: asset, size: 640, aspect: assetAspect(asset))
-                        .background(Color.primary.opacity(0.045))
-                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                        .contentShape(Rectangle())
-                        .onTapGesture { selected = asset }
-                        .onAppear { if asset.id == photos.prefix(limit).last?.id { limit += 40 } }
+            LazyVStack(spacing: 5) {
+                ForEach(Array(stride(from: 0, to: visible.count, by: 12)), id: \.self) { start in
+                    WaterfallLayout(minimumColumnWidth: 148, spacing: 5) {
+                        ForEach(visible[start..<min(start + 12, visible.count)]) { asset in
+                            AssetImage(asset: asset, size: 640, aspect: assetAspect(asset))
+                                .background(Color.primary.opacity(0.045))
+                                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                .contentShape(Rectangle())
+                                .onTapGesture { selected = asset }
+                        }
+                    }
+                }
+                if let last, limit < ordered.count {
+                    ProgressView().id(last).onAppear { if last == ordered.prefix(limit).last?.id { limit += 40 } }
                 }
             }
             .padding(10)
@@ -923,6 +960,6 @@ struct GalleryView: View {
         .accessibilityIdentifier("portfolio-photo-wall")
         .navigationTitle(portfolio?.name ?? "作品集")
         .photoBackdrop()
-        .fullScreenCover(item: $selected) { asset in ImmersiveView(ids: photos.map(\.id), initialID: asset.id, batchID: nil, round: .fine) }
+        .fullScreenCover(item: $selected) { asset in ImmersiveView(ids: ordered.map(\.id), initialID: asset.id, batchID: nil, round: .fine) }
     }
 }
