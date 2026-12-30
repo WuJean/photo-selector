@@ -141,8 +141,13 @@ enum AlbumInspiration {
         let counts = Dictionary(analyses.flatMap(\.labels).map { ($0, 1) }, uniquingKeysWith: +)
         let tags = counts.keys.sorted { counts[$0] == counts[$1] ? $0 < $1 : counts[$0]! > counts[$1]! }
         let n = min(12, analyses.count)
-        let excerpts = (0..<n).map { index in
-            String(analyses[index * (analyses.count - 1) / max(1, n - 1)].description.prefix(90))
+        let intervals = max(1, n - 1)
+        let lastIndex = analyses.count - 1
+        var excerpts: [String] = []
+        for index in 0..<n {
+            let sample = index * lastIndex / intervals
+            let description: String = analyses[sample].description
+            excerpts.append(String(description.prefix(90)))
         }
         return ImageGeneration.portfolioPrompt(concept: details.map { String($0.prefix(240)) }.joined(separator: "，"),
             description: excerpts.joined(separator: "，"), tags: tags.prefix(15).map { String($0.prefix(30)) })
