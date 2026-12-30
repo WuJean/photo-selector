@@ -106,6 +106,42 @@ final class PhotoReferenceTests: XCTestCase {
         XCTAssertTrue(provider.cancelledRequestIDs.isEmpty)
     }
 
+    func testPhotoKitDisplayRechecksAuthorizationForEachVisit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let image = Self.solidImage(.orange)
+        let provider = StubPhotoKitImageProvider()
+        provider.synchronousImageResponse = (image, false, nil)
+        let media = try MediaStore(root: root, photoProvider: provider)
+        let asset = LocalAsset(source: .photos, sourceID: "photo-id", name: "photo.heic")
+
+        let first = try await Self.collect(await media.displayImages(asset, maxSize: 360))
+        let second = try await Self.collect(await media.displayImages(asset, maxSize: 360))
+
+        XCTAssertEqual(first.count, 1)
+        XCTAssertEqual(second.count, 1)
+        XCTAssertTrue(second[0] === image)
+        XCTAssertEqual(provider.imageCalls.count, 2, "A cached rendition must not bypass a later Photos authorization change")
+    }
+
+    func testRecentlyDisplayedOwnedFileReusesBoundedDecodedImage() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let provider = StubPhotoKitImageProvider()
+        let media = try MediaStore(root: root, photoProvider: provider)
+        var asset = LocalAsset(source: .owned, sourceID: "asset-file", name: "photo.jpg")
+        asset.ownedPath = "originals/photo.jpg"
+        try XCTUnwrap(Self.solidImage(.orange).jpegData(compressionQuality: 1)).write(to: media.url(asset.ownedPath!))
+
+        let first = try await Self.collect(await media.displayImages(asset, maxSize: 360))
+        let second = try await Self.collect(await media.displayImages(asset, maxSize: 360))
+
+        XCTAssertEqual(first.count, 1)
+        XCTAssertEqual(second.count, 1)
+        XCTAssertTrue(second[0] === first[0])
+        XCTAssertTrue(provider.imageCalls.isEmpty)
+    }
+
     func testCancellingDisplayCancelsTheActivePhotoKitRequest() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

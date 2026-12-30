@@ -15,8 +15,15 @@ struct FocalMetadata: Sendable {
 }
 
 actor MediaStore {
+    private final class CachedDisplayImage: NSObject {
+        let image: UIImage
+        let expiresAt: Date
+        init(image: UIImage, expiresAt: Date) { self.image = image; self.expiresAt = expiresAt }
+    }
+
     let root: URL
     private let photoProvider: PhotoKitImageProviding
+    private let displayCache = NSCache<NSString, CachedDisplayImage>()
     private let localPhotoRequestTimeout: TimeInterval
     private let networkPhotoRequestTimeout: TimeInterval
     init(
@@ -29,6 +36,8 @@ actor MediaStore {
         self.photoProvider = photoProvider
         self.localPhotoRequestTimeout = max(0.01, localPhotoRequestTimeout)
         self.networkPhotoRequestTimeout = max(0.01, networkPhotoRequestTimeout)
+        displayCache.countLimit = 96
+        displayCache.totalCostLimit = 48 * 1024 * 1024
         for folder in ["previews", "originals", "creations", "staging"] { try FileManager.default.createDirectory(at: root.appendingPathComponent(folder), withIntermediateDirectories: true) }
     }
     nonisolated func url(_ relative: String) throws -> URL {
@@ -87,11 +96,17 @@ actor MediaStore {
             let task = Task { [weak self] in
                 guard let self else { continuation.finish(); return }
                 do {
+                    if asset.source != .photos, let cached = await self.cachedDisplayImage(asset, maxSize: maxSize) {
+                        if case .terminated = continuation.yield(cached) { throw CancellationError() }
+                        continuation.finish()
+                        return
+                    }
                     if asset.source == .photos {
                         try await self.produceDisplayImages(asset, maxSize: maxSize, continuation: continuation)
                     } else {
                         let image = try await self.image(asset, maxSize: maxSize)
                         try Task.checkCancellation()
+                        await self.storeDisplayImage(image, key: Self.displayCacheKey(asset, maxSize: maxSize))
                         if case .terminated = continuation.yield(image) { return }
                     }
                     continuation.finish()
@@ -106,7 +121,7 @@ actor MediaStore {
     }
 
     private enum PhotoImageResult {
-        case image
+        case image(UIImage)
         case failed(Error?)
         case cancelled
     }
@@ -167,6 +182,7 @@ actor MediaStore {
     ) async -> PhotoImageResult {
         await withTaskCancellationHandler {
             var receivedImage = false
+            var lastImage: UIImage?
             for await outcome in request.stream {
                 if Task.isCancelled { return .cancelled }
                 switch outcome {
@@ -175,20 +191,43 @@ actor MediaStore {
                 case .image(let image, let final):
                     if case .terminated = continuation.yield(image) { return .cancelled }
                     receivedImage = true
-                    if final { return .image }
+                    lastImage = image
+                    if final { return .image(image) }
                 case .finished(let fallback, let error):
                     if let fallback {
                         if !receivedImage, case .terminated = continuation.yield(fallback) { return .cancelled }
-                        return .image
+                        return .image(lastImage ?? fallback)
                     }
                     return .failed(error)
                 }
             }
             if Task.isCancelled { return .cancelled }
-            return receivedImage ? .image : .failed(nil)
+            return receivedImage ? .image(lastImage!) : .failed(nil)
         } onCancel: {
             request.control.cancel()
         }
+    }
+
+    private func cachedDisplayImage(_ asset: LocalAsset, maxSize: Int) -> UIImage? {
+        let key = Self.displayCacheKey(asset, maxSize: maxSize) as NSString
+        guard let cached = displayCache.object(forKey: key), cached.expiresAt > Date() else {
+            displayCache.removeObject(forKey: key)
+            return nil
+        }
+        return cached.image
+    }
+
+    private func storeDisplayImage(_ image: UIImage, key: String) {
+        let bytes = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+        displayCache.setObject(
+            CachedDisplayImage(image: image, expiresAt: Date().addingTimeInterval(10)),
+            forKey: key as NSString,
+            cost: max(1, bytes)
+        )
+    }
+
+    private nonisolated static func displayCacheKey(_ asset: LocalAsset, maxSize: Int) -> String {
+        [asset.id, asset.source.rawValue, asset.sourceID, asset.previewPath ?? "", asset.ownedPath ?? "", asset.digest ?? "", String(max(1, maxSize))].joined(separator: "|")
     }
 
     private func photoImageEvents(
@@ -250,7 +289,7 @@ actor MediaStore {
             // download a Photos original or write an app-owned preview JPEG.
             let thumbnail = try await photoThumbnail(asset.sourceID, maxSize: 320, allowNetwork: false)
             guard let cg = thumbnail.cgImage else { throw PhotoError.message("无法读取照片缩略图") }
-            return try await Self.renderPhotoFingerprint(cg, asset: asset)
+            return await Self.renderPhotoFingerprint(cg, asset: asset)
         }
         let image = try await image(asset, maxSize: 1600, allowNetwork: allowNetwork)
         guard let cg = image.cgImage else { throw PhotoError.message("无法生成预览") }
@@ -309,8 +348,8 @@ actor MediaStore {
     }
     /// Computes the lightweight similarity data for Photos without retaining
     /// image bytes or creating an app-owned display preview.
-    nonisolated private static func renderPhotoFingerprint(_ cg: CGImage, asset: LocalAsset) async throws -> LocalAsset {
-        try await Task.detached(priority: .utility) {
+    nonisolated private static func renderPhotoFingerprint(_ cg: CGImage, asset: LocalAsset) async -> LocalAsset {
+        await Task.detached(priority: .utility) {
             var asset = asset
             #if !targetEnvironment(simulator)
             let request = VNGenerateImageFeaturePrintRequest(); let handler = VNImageRequestHandler(cgImage: cg)
@@ -337,9 +376,88 @@ actor MediaStore {
             return asset
         }
     }
+
+    /// Streams imported files in small slices so the first usable photos can
+    /// enter the library while a large card or folder is still being scanned.
+    /// The security scope remains active for the full enumeration and stops
+    /// promptly when the stream is cancelled.
+    func externalBatches(_ selected: URL) -> AsyncThrowingStream<[LocalAsset], Error> {
+        AsyncThrowingStream(bufferingPolicy: .bufferingOldest(2)) { continuation in
+            let task = Task.detached(priority: .utility) {
+                let scoped = selected.startAccessingSecurityScopedResource()
+                defer { if scoped { selected.stopAccessingSecurityScopedResource() } }
+                do {
+                    let directory = (try selected.resourceValues(forKeys: [.isDirectoryKey])).isDirectory ?? false
+                    let bookmark = try selected.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+                    var batch: [LocalAsset] = []
+                    func flush() async throws {
+                        guard !batch.isEmpty else { return }
+                        while !Task.isCancelled {
+                            switch continuation.yield(batch) {
+                            case .enqueued:
+                                batch.removeAll(keepingCapacity: true)
+                                return
+                            case .dropped:
+                                // Keep at most two batches buffered and apply
+                                // backpressure instead of losing import rows.
+                                try await Task.sleep(for: .milliseconds(5))
+                            case .terminated:
+                                throw CancellationError()
+                            @unknown default:
+                                throw CancellationError()
+                            }
+                        }
+                        throw CancellationError()
+                    }
+                    func append(_ file: URL) async throws {
+                        guard !Task.isCancelled else { return }
+                        guard ["jpg", "jpeg", "png", "heic", "heif"].contains(file.pathExtension.lowercased()) else { return }
+                        let values = try file.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+                        guard values.isRegularFile == true, values.isSymbolicLink != true else { return }
+                        var asset = LocalAsset(source: .external, sourceID: directory ? String(file.path.dropFirst(selected.path.count + 1)) : "", name: file.lastPathComponent, bookmark: bookmark)
+                        if let source = CGImageSourceCreateWithURL(file as CFURL, nil) { Self.metadata(source, asset: &asset) }
+                        batch.append(asset)
+                        if batch.count == 100 {
+                            try await flush()
+                        }
+                    }
+                    if directory {
+                        var scanError: Error?
+                        guard let files = FileManager.default.enumerator(at: selected, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, error in
+                            scanError = error
+                            return false
+                        }) else {
+                            throw PhotoError.message("无法读取所选文件夹")
+                        }
+                        while let file = files.nextObject() as? URL {
+                            try Task.checkCancellation()
+                            do { try await append(file) }
+                            catch { scanError = error; break }
+                        }
+                        if let scanError { try await flush(); throw scanError }
+                    } else {
+                        try await append(selected)
+                    }
+                    try await flush()
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { @Sendable _ in task.cancel() }
+        }
+    }
+
     private static func metadata(_ source: CGImageSource, asset: inout LocalAsset) {
         guard let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return }
-        asset.width = p[kCGImagePropertyPixelWidth] as? Int ?? 0; asset.height = p[kCGImagePropertyPixelHeight] as? Int ?? 0
+        let width = p[kCGImagePropertyPixelWidth] as? Int ?? 0
+        let height = p[kCGImagePropertyPixelHeight] as? Int ?? 0
+        let orientation = p[kCGImagePropertyOrientation] as? Int ?? 1
+        let swapsDimensions = [5, 6, 7, 8].contains(orientation)
+        asset.width = swapsDimensions ? height : width
+        asset.height = swapsDimensions ? width : height
         if let exif = p[kCGImagePropertyExifDictionary] as? [CFString: Any] {
             asset.focalLength = exif[kCGImagePropertyExifFocalLength] as? Double
             asset.equivalentFocalLength = (exif[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber)?.doubleValue

@@ -5,6 +5,25 @@ import PhotoCore
 
 @MainActor
 final class QueueRecoveryTests: XCTestCase {
+    func testOfflinePhotoDoesNotBlockLocalPhoto() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).image { _ in }
+        let model = try AppModel(root: root, loadImage: { asset, _, _ in
+            if asset.sourceID == "offline" { throw PhotoError.message("未连接") }
+            return image
+        }, analyzeImage: { _, _, _, _ in
+            PhotoAnalysis(subject: "风景", distance: "远景", extras: [], description: "本机照片", model: "test")
+        }, analysisReadiness: { _, _ in true })
+        let assets = ["offline", "local"].map { LocalAsset(source: .owned, sourceID: $0, name: $0) }
+        try seed(model, assets: assets)
+        model.runAnalysis()
+        let finished = await eventually { model.state.tasks.allSatisfy { $0.status == .complete || $0.status == .paused } }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(model.state.tasks.first { $0.assetID == assets[0].id }?.status, .paused)
+        XCTAssertEqual(model.state.assets.last?.analysis?.description, "本机照片")
+    }
+
     func testPauseAndResumeDuringImageLoadKeepsReplacementRunner() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

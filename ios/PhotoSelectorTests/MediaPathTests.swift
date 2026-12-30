@@ -1,4 +1,8 @@
 import XCTest
+import ImageIO
+import UniformTypeIdentifiers
+import UIKit
+import PhotoCore
 @testable import PhotoSelector
 
 final class MediaPathTests: XCTestCase {
@@ -77,5 +81,52 @@ final class MediaPathTests: XCTestCase {
             withDestinationPath: outside.appendingPathComponent("missing-directory").path
         )
         XCTAssertThrowsError(try media.url("originals/dangling/new.jpg"))
+    }
+
+    func testExternalBatchImportStreamsPhotosAndAppliesOrientationToDimensions() async throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let folder = parent.appendingPathComponent("camera-card", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let first = folder.appendingPathComponent("portrait.jpg")
+        let second = folder.appendingPathComponent("landscape.jpg")
+        try Self.jpeg(width: 80, height: 40, orientation: 6).write(to: first)
+        try Self.jpeg(width: 90, height: 50, orientation: 1).write(to: second)
+        let repeatedJPEG = try Self.jpeg(width: 12, height: 10, orientation: 1)
+        for index in 0..<203 {
+            try repeatedJPEG.write(to: folder.appendingPathComponent("extra-\(index).jpg"))
+        }
+        try Data("ignore".utf8).write(to: folder.appendingPathComponent("notes.txt"))
+        let media = try MediaStore(root: parent.appendingPathComponent("library", isDirectory: true))
+
+        var assets: [LocalAsset] = []
+        var batchSizes: [Int] = []
+        for try await batch in await media.externalBatches(folder) {
+            XCTAssertLessThanOrEqual(batch.count, 100)
+            batchSizes.append(batch.count)
+            assets.append(contentsOf: batch)
+        }
+
+        XCTAssertEqual(assets.count, 205)
+        XCTAssertEqual(batchSizes.count, 3)
+        let portrait = try XCTUnwrap(assets.first { $0.name == "portrait.jpg" })
+        XCTAssertEqual(portrait.width, 40)
+        XCTAssertEqual(portrait.height, 80)
+    }
+
+    private static func jpeg(width: Int, height: Int, orientation: Int) throws -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil), let cgImage = image.cgImage else {
+            throw PhotoError.message("无法创建测试图片")
+        }
+        CGImageDestinationAddImage(destination, cgImage, [kCGImagePropertyOrientation: orientation] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw PhotoError.message("无法写入测试图片") }
+        return data as Data
     }
 }

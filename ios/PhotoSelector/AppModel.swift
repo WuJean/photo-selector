@@ -17,6 +17,7 @@ import PhotoCore
     @Published var busy = false
     @Published var focusedID: String?
     @Published var aiConfig: AIConfiguration
+    @Published var hasAnalysisService = false
     @Published var allowCloudDownload = false
     @Published var groups: [[String]] = []
     let library: LocalLibrary
@@ -29,6 +30,7 @@ import PhotoCore
     var artworkCache: [String: UIImage] = [:]
     /// Rendered posters, cached per photograph and portfolio.
     var posterCache: [String: UIImage] = [:]
+    private(set) lazy var assetByID = Dictionary(state.assets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     private let prepareAsset: MediaPreparer
     private let loadImage: ImageLoader
     private let analyzeImage: ImageAnalyzer
@@ -61,9 +63,16 @@ import PhotoCore
                 && !config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && !key.isEmpty
         }
+        refreshAnalysisReadiness()
     }
+    func refreshAnalysisReadiness() { hasAnalysisService = analysisReadiness(aiConfig, Keychain.load()) }
     func change(_ action: (inout LocalLibraryState) throws -> Void) throws {
-        try library.transaction(action); state = library.state
+        try library.transaction(action)
+        let updated = library.state
+        if updated.assets != state.assets {
+            assetByID = Dictionary(updated.assets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        state = updated
     }
     func perform(_ action: () throws -> Void) { do { try action() } catch { self.error = error.localizedDescription } }
     /// Reports an outcome the user should read but that must not look like a failure.
@@ -77,6 +86,7 @@ import PhotoCore
         if let key { try Keychain.save(key) }
         if let imageKey { try Keychain.saveImage(imageKey) }
         UserDefaults.standard.set(try JSONEncoder().encode(config), forKey: "ai.config"); aiConfig = config
+        refreshAnalysisReadiness()
         runAnalysis()
     }
     func importPhotos(start: Date, end: Date, albumID: String?, batchID: String, selectedIDs: Set<String>? = nil) async {
@@ -84,23 +94,16 @@ import PhotoCore
         do {
             let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
             guard status == .authorized || status == .limited else { throw PhotoError.message("请在系统设置中允许照片访问") }
-            let options = PHFetchOptions(); options.predicate = NSPredicate(format: "mediaType == %d AND creationDate >= %@ AND creationDate < %@", PHAssetMediaType.image.rawValue, start as NSDate, end as NSDate); options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-            let fetch: PHFetchResult<PHAsset>
-            if let albumID, let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [albumID], options: nil).firstObject { fetch = PHAsset.fetchAssets(in: album, options: options) }
-            else { fetch = PHAsset.fetchAssets(with: options) }
-            var chunk: [LocalAsset] = []
+            let request = PhotoRangeRequest(start: start, end: end, albumID: albumID)
             var imported = 0
-            for i in 0..<fetch.count {
+            let chunks = request.references(selectedIDs: selectedIDs)
+            for try await chunk in chunks {
                 try Task.checkCancellation()
-                let photo = fetch.object(at: i)
-                if let selectedIDs, !selectedIDs.contains(photo.localIdentifier) { continue }
-                progress = "读取相册 \(i + 1)/\(fetch.count)"
-                var asset = LocalAsset(source: .photos, sourceID: photo.localIdentifier, name: PHAssetResource.assetResources(for: photo).first?.originalFilename ?? "照片.heic")
-                asset.takenAt = photo.creationDate; asset.width = photo.pixelWidth; asset.height = photo.pixelHeight
-                chunk.append(asset); imported += 1
-                if chunk.count == 50 { try register(chunk, batchID: batchID); chunk = []; await Task.yield() }
+                try register(chunk, batchID: batchID)
+                imported += chunk.count
+                progress = "已连接 \(imported) 张照片"
+                await Task.yield()
             }
-            if !chunk.isEmpty { try register(chunk, batchID: batchID) }
             if imported == 0 { throw PhotoError.message("这个范围内没有可导入的照片") }
             startMediaPreparation()
         } catch { self.error = error.localizedDescription }
@@ -113,7 +116,7 @@ import PhotoCore
     func loadFocalMetadata(assetIDs: [String]) async {
         let ids = Array(Set(assetIDs)).filter { id in
             guard !focalMetadataRequests.contains(id), !focalMetadataAttempted.contains(id),
-                  let asset = state.assets.first(where: { $0.id == id }) else { return false }
+                  let asset = assetByID[id] else { return false }
             return asset.equivalentFocalLength == nil
         }
         guard !ids.isEmpty else { return }
@@ -130,7 +133,7 @@ import PhotoCore
         var pending: [String: FocalMetadata] = [:]
         await withTaskGroup(of: (String, FocalMetadata?).self) { group in
             for _ in 0..<min(2, ids.count) {
-                guard let id = next.next(), let asset = state.assets.first(where: { $0.id == id }) else { continue }
+                guard let id = next.next(), let asset = assetByID[id] else { continue }
                 let media = self.media
                 group.addTask { (id, try? await media.focalMetadata(asset)) }
             }
@@ -144,7 +147,7 @@ import PhotoCore
                         pending.removeAll(keepingCapacity: true)
                     }
                 }
-                if let id = next.next(), let asset = state.assets.first(where: { $0.id == id }) {
+                if let id = next.next(), let asset = assetByID[id] {
                     let media = self.media
                     group.addTask { (id, try? await media.focalMetadata(asset)) }
                 }
@@ -166,7 +169,7 @@ import PhotoCore
 
     private func persistFocalMetadata(_ metadataByID: [String: FocalMetadata]) {
         let updates = metadataByID.filter { id, metadata in
-            guard let asset = state.assets.first(where: { $0.id == id }) else { return false }
+            guard let asset = assetByID[id] else { return false }
             return (asset.focalLength == nil && metadata.focalLength != nil)
                 || (asset.equivalentFocalLength == nil && metadata.equivalentFocalLength != nil)
         }
@@ -182,23 +185,34 @@ import PhotoCore
     func importFiles(_ urls: [URL], batchID: String) async {
         busy = true; defer { busy = false; progress = "" }
         do {
-            var imported = 0, skipped = 0
-            for url in urls {
-                let assets = try await media.externalAssets(url)
-                for offset in stride(from: 0, to: assets.count, by: 50) {
-                    let slice = Array(assets[offset..<min(offset + 50, assets.count)])
-                    let room = ImportPolicy.maxPhotosPerImport - imported
-                    guard room > 0 else { skipped += slice.count; continue }
-                    let take = Array(slice.prefix(room))
-                    skipped += slice.count - take.count
-                    imported += take.count
-                    progress = "登记文件 \(imported)/\(imported + skipped)"
-                    try register(take, batchID: batchID); await Task.yield()
-                }
+            var imported = 0
+            var failures = [String]()
+            var pending = [LocalAsset]()
+            func flush() throws {
+                guard !pending.isEmpty else { return }
+                try register(pending, batchID: batchID)
+                imported += pending.count
+                pending.removeAll(keepingCapacity: true)
+                progress = "已登记 \(imported) 张"
             }
-            if imported == 0 { throw PhotoError.message("没有找到可导入的照片") }
-            if skipped > 0 { notify("已导入 \(imported) 张，另有 \(skipped) 张超出本次上限，可以再导入一次。", title: "已按上限导入") }
+            for url in urls {
+                var iterator = await media.externalBatches(url).makeAsyncIterator()
+                while !Task.isCancelled {
+                    let slice: [LocalAsset]
+                    do {
+                        guard let next = try await iterator.next() else { break }
+                        slice = next
+                    } catch is CancellationError { break }
+                    catch { failures.append(url.lastPathComponent); break }
+                    pending += slice
+                    if pending.count >= 100 || imported == 0 { try flush(); await Task.yield() }
+                }
+                if Task.isCancelled { break }
+            }
+            try flush()
+            guard imported > 0 else { throw PhotoError.message(failures.isEmpty ? "没有找到可导入的照片" : "无法读取所选来源，请重新连接后重试") }
             startMediaPreparation()
+            if !failures.isEmpty { notify("已登记 \(imported) 张。请重新连接后重试：\(failures.prefix(3).joined(separator: "、"))", title: "部分来源不可用") }
         } catch { self.error = error.localizedDescription }
     }
     func reconnect(_ folder: URL, batchID: String) async {
@@ -270,13 +284,16 @@ import PhotoCore
             // instead of once per photo.
             var expired = Set(self.state.cleanupCandidates(now: Date()))
             var knownAssetCount = self.state.assets.count
+            var remaining = ArraySlice<LocalAsset>()
             while !Task.isCancelled {
                 if self.state.assets.count != knownAssetCount {
                     expired = Set(self.state.cleanupCandidates(now: Date()))
                     knownAssetCount = self.state.assets.count
                 }
-                let candidates = self.state.assets.filter { Self.needsMediaPreparation($0) && !expired.contains($0.id) && !attempted.contains($0.id) }
-                guard !candidates.isEmpty else {
+                if remaining.isEmpty {
+                    remaining = self.state.assets.filter { Self.needsMediaPreparation($0) && !expired.contains($0.id) && !attempted.contains($0.id) }[...]
+                }
+                guard !remaining.isEmpty else {
                     pending = self.flushPrepared(pending)
                     self.groups = await self.groupSnapshot()
                     if Task.isCancelled { break }
@@ -289,9 +306,10 @@ import PhotoCore
                     if self.state.assets.contains(where: { Self.needsMediaPreparation($0) && !expired.contains($0.id) && !attempted.contains($0.id) }) { continue }
                     break
                 }
-                let window = Array(candidates.prefix(ImportPolicy.previewConcurrency))
+                let window = remaining.prefix(ImportPolicy.previewConcurrency).compactMap { self.assetByID[$0.id] }
+                remaining = remaining.dropFirst(ImportPolicy.previewConcurrency)
                 for asset in window { attempted.insert(asset.id) }
-                if window.contains(where: { $0.source != .photos }) { self.progress = "生成预览 \(attempted.count)" }
+                if !self.busy && window.contains(where: { $0.source != .photos }) { self.progress = "生成预览 \(attempted.count)" }
                 await withTaskGroup(of: (LocalAsset?, String?).self) { group in
                     for asset in window {
                         group.addTask { [weak self] in
@@ -338,8 +356,8 @@ import PhotoCore
     private func flushPrepared(_ pending: [String: LocalAsset]) -> [String: LocalAsset] {
         guard !pending.isEmpty else { return pending }
         try? change { s in
-            for (id, prepared) in pending {
-                guard let i = s.assets.firstIndex(where: { $0.id == id }) else { continue }
+            for i in s.assets.indices {
+                guard let prepared = pending[s.assets[i].id] else { continue }
                 Self.mergePreparedMedia(prepared, into: &s.assets[i])
             }
         }
@@ -375,7 +393,7 @@ import PhotoCore
         while !copyQueue.isEmpty {
             let id = copyQueue.removeFirst()
             defer { offlinePhotoCopies.remove(id) }
-            guard let asset = state.assets.first(where: { $0.id == id }), asset.ownedPath == nil, asset.source == .external || offlinePhotoCopies.contains(id) else { continue }
+            guard let asset = assetByID[id], asset.ownedPath == nil, asset.source == .external || offlinePhotoCopies.contains(id) else { continue }
             do {
                 progress = "保存原片：\(asset.name)"
                 let copied = try await media.copyOriginal(asset, allowNetwork: allowCloudDownload)
@@ -385,7 +403,7 @@ import PhotoCore
         progress = ""
     }
     func runAnalysis() {
-        guard analysisRunner == nil else { return }
+        guard analysisRunner == nil, state.tasks.contains(where: { $0.status == .waiting }) else { return }
         let config = aiConfig
         let key = Keychain.load()
         // Keep queued work waiting until the user has configured a remote
@@ -405,12 +423,15 @@ import PhotoCore
                 guard !ProcessInfo.processInfo.isLowPowerModeEnabled, ProcessInfo.processInfo.thermalState != .serious, ProcessInfo.processInfo.thermalState != .critical else { break }
                 let config = self.aiConfig; let key = Keychain.load()
                 guard self.analysisReadiness(config, key) else { break }
-                guard let task = self.state.tasks.first(where: { $0.status == .waiting }), let asset = self.state.assets.first(where: { $0.id == task.assetID }) else { break }
+                guard let task = self.state.tasks.first(where: { $0.status == .waiting }), let asset = self.assetByID[task.assetID] else { break }
+                var readingPhoto = false
                 do {
                     try self.change { s in if let i = s.tasks.firstIndex(where: { $0.id == task.id }) { s.tasks[i].status = .running; s.tasks[i].model = config.model } }
                     try Task.checkCancellation()
                     guard self.isCurrentAnalysisTask(task, runnerID: runnerID) else { continue }
+                    readingPhoto = true
                     let image = try await self.loadImage(asset, 1080, self.allowCloudDownload)
+                    readingPhoto = false
                     try Task.checkCancellation()
                     // Photo loading may suspend while the user pauses/cancels the queue
                     // or changes this task's generation. Never dispatch stale work to AI.
@@ -423,6 +444,8 @@ import PhotoCore
                     guard !Task.isCancelled, self.analysisRunnerID == runnerID else { break }
                     guard self.isCurrentAnalysisTask(task, runnerID: runnerID) else { continue }
                     self.perform { try self.change { s in if let i = s.tasks.firstIndex(where: { $0.id == task.id }), s.tasks[i].generation == task.generation, s.tasks[i].status == .running { s.tasks[i].status = .paused; s.tasks[i].message = error.localizedDescription } } }
+                    // An unavailable SD card or cloud photo must not block local photos.
+                    if readingPhoto { await Task.yield(); continue }
                     // Missing service/authorization pauses dispatch, rather than exhausting the library.
                     break
                 }
@@ -452,8 +475,8 @@ import PhotoCore
         } catch { self.error = error.localizedDescription }
     }
     func cleanupExpired() async {
-            for id in state.cleanupCandidates(now: Date()) {
-                guard let asset = state.assets.first(where: { $0.id == id }) else { continue }
+            for id in state.cleanupCandidates(now: Date()) where assetByID[id]?.previewPath != nil {
+                guard let asset = assetByID[id] else { continue }
                 do { try await media.removePreview(asset); try change { s in if let i = s.assets.firstIndex(where: { $0.id == id }) { s.assets[i].previewPath = nil } } } catch { self.error = error.localizedDescription }
             }
     }
@@ -462,7 +485,8 @@ import PhotoCore
             await cleanupExpired()
             startMediaPreparation()
             groups = await groupSnapshot(); runAnalysis()
-            await copySelected(state.assets.filter { state.isFinalist($0.id) && $0.source == .external && $0.ownedPath == nil }.map(\.id))
+            let finalists = Set(state.batches.flatMap { $0.photos.filter(\.finalist).map(\.assetID) })
+            await copySelected(state.assets.filter { $0.source == .external && $0.ownedPath == nil && finalists.contains($0.id) }.map(\.id))
         }
     }
 }

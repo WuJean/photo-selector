@@ -5,14 +5,14 @@ import PhotoCore
 
 @MainActor
 final class ImportPolicyTests: XCTestCase {
-    /// One import must never register more photos than the documented limit.
-    func testFileImportStopsAtThePerImportLimit() async throws {
+    /// An entire card is registered without asking the user to reselect it.
+    func testFileImportContinuesBeyondFirstTwoHundred() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let folder = root.appendingPathComponent("shots", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let extra = 12
-        for index in 0..<(ImportPolicy.maxPhotosPerImport + extra) {
+        let count = 212
+        for index in 0..<count {
             try jpeg(index).write(to: folder.appendingPathComponent("shot-\(index).jpg"))
         }
         let model = try AppModel(root: root.appendingPathComponent("library"), prepareAsset: { asset, _ in
@@ -21,10 +21,11 @@ final class ImportPolicyTests: XCTestCase {
         let batchID = try model.createBatch("测试")
         await model.importFiles([folder], batchID: batchID)
 
-        XCTAssertEqual(model.state.assets.count, ImportPolicy.maxPhotosPerImport, "一次导入不能超过上限")
-        XCTAssertEqual(model.state.batches.first?.photos.count, ImportPolicy.maxPhotosPerImport)
-        XCTAssertEqual(model.alertTitle, "已按上限导入")
-        XCTAssertTrue(model.error?.contains("超出") == true, "超出上限时必须告诉用户还有多少张没导入")
+        XCTAssertEqual(Set(model.state.assets.map(\.name)).count, count)
+        XCTAssertEqual(model.state.batches.first?.photos.count, count)
+        XCTAssertNil(model.error)
+        let done = await eventually { model.state.assets.allSatisfy { $0.previewPath != nil } }
+        XCTAssertTrue(done)
     }
 
     /// A small folder is imported completely and without a warning.
@@ -80,7 +81,7 @@ final class ImportPolicyTests: XCTestCase {
         first.perceptualHash = 0b1010_1010; second.perceptualHash = 0b1010_1010; other.perceptualHash = 0b0101_0101
         first.takenAt = taken; second.takenAt = taken.addingTimeInterval(10); other.takenAt = taken
 
-        let groups = await media.groups([first, second, other])
+        let groups = media.groups([first, second, other])
         XCTAssertEqual(groups.count, 2, "相同指纹的照片应该归为一组")
         XCTAssertEqual(groups.first { $0.contains(first.id) }, [first.id, second.id])
         XCTAssertTrue(groups.contains { $0 == [other.id] })
