@@ -1,5 +1,85 @@
 import SwiftUI
 
+/// Geometry comes from the current view, in its own coordinate system. A
+/// partially open display may be divided vertically *or* horizontally.
+struct DuoPanes: Equatable {
+    let photo: CGRect
+    let tools: CGRect
+    let sideBySide: Bool
+
+    init?(size: CGSize, division: CGRect) {
+        let bounds = CGRect(origin: .zero, size: size)
+        let band = division.intersection(bounds)
+        guard !band.isNull, !band.isEmpty else { return nil }
+        sideBySide = band.height > band.width
+        if sideBySide {
+            photo = CGRect(x: 0, y: 0, width: band.minX, height: size.height)
+            tools = CGRect(x: band.maxX, y: 0, width: size.width - band.maxX, height: size.height)
+        } else {
+            photo = CGRect(x: 0, y: 0, width: size.width, height: band.minY)
+            tools = CGRect(x: 0, y: band.maxY, width: size.width, height: size.height - band.maxY)
+        }
+        // A transient strip during a window transition isn't a usable pane.
+        guard min(photo.width, tools.width) >= 180, min(photo.height, tools.height) >= 138 else { return nil }
+    }
+}
+
+extension GeometryProxy {
+    var duoPanes: DuoPanes? {
+        #if compiler(>=6.4)
+        if #available(iOS 27.1, *) {
+            for region in reservedRegions(kind: .division) where region.isActive {
+                if let panes = DuoPanes(size: size, division: region.frame) { return panes }
+            }
+        }
+        #endif
+        return nil
+    }
+
+    var offersTwoColumns: Bool {
+        if duoPanes != nil { return true }
+        return size.width >= 620 && size.height >= 310
+    }
+}
+
+/// Split around the actual fold when present. Without a division, keep wide
+/// windows side by side, including a nearly square unfolded inner display.
+struct DuoWorkspace<Primary: View, Secondary: View>: View {
+    let primary: Primary
+    let secondary: Secondary
+    var panelWidth: CGFloat
+    init(panelWidth: CGFloat = 336, @ViewBuilder primary: () -> Primary, @ViewBuilder secondary: () -> Secondary) {
+        self.primary = primary()
+        self.secondary = secondary()
+        self.panelWidth = panelWidth
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            #if compiler(>=6.4)
+            if #available(iOS 27.1, *) {
+                let axes: Axis.Set = proxy.duoPanes?.sideBySide == false ? .vertical : .horizontal
+                ArrangementView {
+                    primary.splitArrangementLayoutSize(minWidth: 200, idealWidth: 480, minHeight: 138, idealHeight: 400)
+                } secondary: {
+                    secondary.splitArrangementLayoutSize(minWidth: 230, idealWidth: panelWidth, minHeight: 138, idealHeight: 310)
+                }
+                .arrangementViewStyle(.split.axes(axes))
+            } else { legacy(width: proxy.size.width) }
+            #else
+            legacy(width: proxy.size.width)
+            #endif
+        }
+    }
+
+    private func legacy(width: CGFloat) -> some View {
+        HStack(spacing: 10) {
+            primary.frame(maxWidth: .infinity)
+            secondary.frame(width: min(width * 0.48, panelWidth))
+        }
+    }
+}
+
 enum DuoLayoutStyle: Equatable {
     case split
     case overlay
@@ -16,14 +96,12 @@ enum DuoLayoutStyle: Equatable {
 struct DuoLayout<Primary: View, Secondary: View>: View {
     let primary: Primary
     let secondary: Secondary
-    /// Hinge state used for the crease gradient. When nil the layout renders
-    /// without it, which keeps the view usable on devices without a hinge.
-    var hinge: HingeState?
+    @ObservedObject var hinge: HingeState
     /// The existing split layout remains the default for editors and tent mode.
     var style: DuoLayoutStyle
 
     /// `hinge` comes first so the call sites can keep using trailing closures.
-    init(hinge: HingeState? = nil, style: DuoLayoutStyle = .split, @ViewBuilder primary: () -> Primary, @ViewBuilder secondary: () -> Secondary) {
+    init(hinge: HingeState, style: DuoLayoutStyle = .split, @ViewBuilder primary: () -> Primary, @ViewBuilder secondary: () -> Secondary) {
         self.primary = primary(); self.secondary = secondary(); self.hinge = hinge; self.style = style
     }
 
@@ -57,7 +135,7 @@ struct DuoLayout<Primary: View, Secondary: View>: View {
             GeometryReader { proxy in
                 FoldGradientOverlay(
                     bands: proxy.reservedRegions(kind: .division).filter(\.isActive).map(\.frame),
-                    intensity: hinge?.posture.foldIntensity ?? 0
+                    intensity: hinge.posture.foldIntensity
                 )
             }
         }

@@ -56,12 +56,25 @@ final class FoldGradientTests: XCTestCase {
     }
 
     /// The intensity follows the hinge posture.
+    func testPanesTrackAsymmetricAndRotatedDivisions() throws {
+        let size = CGSize(width: 847, height: 633)
+        for band in [CGRect(x: 366, y: -8, width: 22, height: 690),
+                     CGRect(x: -15, y: 297, width: 880, height: 19)] {
+            let panes = try XCTUnwrap(DuoPanes(size: size, division: band))
+            XCTAssertEqual(panes.sideBySide, band.width < band.height)
+            XCTAssertFalse(panes.photo.intersects(band))
+            XCTAssertFalse(panes.tools.intersects(band))
+            XCTAssertEqual(panes.tools.maxX, size.width)
+            XCTAssertEqual(panes.tools.maxY, size.height)
+        }
+        XCTAssertNil(DuoPanes(size: size, division: .zero))
+        XCTAssertNil(DuoPanes(size: size, division: CGRect(x: 1, y: 0, width: 20, height: 633)))
+    }
+
     func testFoldIntensityFollowsTheHingePosture() {
         XCTAssertEqual(HingePosture.fullyOpen.foldIntensity, 0)
         XCTAssertEqual(HingePosture.unknown.foldIntensity, 0)
         XCTAssertGreaterThan(HingePosture.partiallyOpen.foldIntensity, 0)
         XCTAssertEqual(HingePosture.closed.foldIntensity, 1)
-        XCTAssertTrue(HingePosture.partiallyOpen.isTent, "部分张开就是帐篷姿态")
-        XCTAssertFalse(HingePosture.closed.isTent)
     }
 }

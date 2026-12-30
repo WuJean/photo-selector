@@ -9,8 +9,6 @@ enum HingePosture: String, Sendable {
     case partiallyOpen
     case fullyOpen
 
-    /// Tent posture: the device stands like a tent on a table.
-    var isTent: Bool { self == .partiallyOpen }
     /// How strongly the fold should be expressed visually.
     var foldIntensity: Double {
         switch self {
@@ -24,12 +22,12 @@ enum HingePosture: String, Sendable {
 /// Observable hinge state shared by the whole app.
 @MainActor final class HingeState: ObservableObject {
     @Published private(set) var posture: HingePosture = .unknown
-    @Published private(set) var angle: Double = 0
+    private(set) var angle: Double = 0
 
     /// Applies a hinge update coming from the system.
     func apply(posture: HingePosture, angle: Double) {
         self.angle = angle
-        self.posture = posture
+        if self.posture != posture { self.posture = posture }
     }
 }
 
