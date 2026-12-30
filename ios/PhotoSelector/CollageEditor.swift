@@ -148,6 +148,7 @@ struct CollageEditor: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .photoBackdrop()
         }
+        .photoStudioChrome()
         .navigationTitle("拼图")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .principal) { Text("拼图").font(.headline) } }
@@ -213,11 +214,12 @@ struct CollageEditor: View {
 
     @ViewBuilder private func portraitLayout(size: CGSize) -> some View {
         VStack(spacing: 10) {
-            canvas
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(8)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-                .overlay(alignment: .trailing) { actionRail.padding(.trailing, 7) }
+            HStack(spacing: 6) {
+                canvas.frame(maxWidth: .infinity, maxHeight: .infinity)
+                actionRail
+            }
+            .padding(8)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             portraitDock
         }
         .padding(.horizontal, 10)

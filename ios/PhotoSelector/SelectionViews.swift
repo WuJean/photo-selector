@@ -1044,13 +1044,16 @@ struct ImmersiveView: View {
                     .position(x: region.midX, y: region.midY)
                     .onChange(of: region.size) { _, _ in resetZoom() }
             }
+            // Let the photo extend behind the Duo status rail while keeping
+            // touch controls in the system-provided safe region.
+            .ignoresSafeArea(.container, edges: .horizontal)
         }
         .background {
             GeometryReader { proxy in
                 blurredBackdrop.frame(width: proxy.size.width, height: proxy.size.height).clipped()
             }.ignoresSafeArea()
         }
-        .statusBarHidden(true)
+        .photoStudioChrome()
         .preferredColorScheme(.dark)
         .interactiveDismissDisabled()
         .onAppear {

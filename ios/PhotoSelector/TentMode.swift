@@ -147,7 +147,7 @@ struct TentSlideshowView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .statusBarHidden(true)
+        .photoStudioChrome()
         .onAppear { start() }
         .onDisappear { stop() }
         .sheet(item: $poster) { preview in

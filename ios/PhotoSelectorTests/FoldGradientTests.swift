@@ -1,4 +1,5 @@
 import XCTest
+import PhotoCore
 import SwiftUI
 import UIKit
 @testable import PhotoSelector
@@ -78,3 +79,56 @@ final class FoldGradientTests: XCTestCase {
         XCTAssertEqual(HingePosture.closed.foldIntensity, 1)
     }
 }
+
+#if DEBUG
+extension FoldGradientTests {
+    /// Host the real views on the device display, using an isolated fixture
+    /// library. Capture only the fixture view, never the app's original window.
+    func testHostedSelectionAndCollageOnActiveDisplay() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive })
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try AppModel(root: directory)
+        try UITestFixtures.seed(model)
+        let batch = try XCTUnwrap(model.state.batches.first)
+        let portfolio = try XCTUnwrap(model.state.portfolios.first)
+        var draft = CollageDraft(collectionID: portfolio.id)
+        draft.cells = portfolio.assetIDs.prefix(3).map { CollageCell($0) }
+        try model.change { $0.drafts = [draft] }
+        let ids = model.state.assets.prefix(6).map(\.id)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true; window.rootViewController = nil }
+        let pages: [(String, AnyView)] = [
+            ("粗筛", AnyView(ImmersiveView(ids: ids, initialID: ids[0], batchID: batch.id, round: .coarse))),
+            ("拼图", AnyView(NavigationStack { CollageEditor(collectionID: portfolio.id) }))
+        ]
+        for (name, page) in pages {
+            let host = UIHostingController(rootView: page.environmentObject(model))
+            window.rootViewController = host
+            window.isHidden = false
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(550))
+            let bounds = host.view.bounds
+            print("Hosted", name, bounds, host.view.safeAreaInsets)
+            XCTAssertEqual(bounds.size, window.bounds.size)
+            let renderer = UIGraphicsImageRenderer(bounds: bounds)
+            let image = renderer.image { _ in
+                XCTAssertTrue(host.view.drawHierarchy(in: bounds, afterScreenUpdates: true))
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            let bitmap = try XCTUnwrap(image.cgImage)
+            var samples = [Double]()
+            for x in 1...15 {
+                for y in 1...15 {
+                    samples.append(try XCTUnwrap(brightness(image, x: bitmap.width * x / 16, y: bitmap.height * y / 16)))
+                }
+            }
+            XCTAssertGreaterThan(samples.max()! - samples.min()!, 0.09, "\(name) should not be a blank surface")
+        }
+    }
+}
+#endif

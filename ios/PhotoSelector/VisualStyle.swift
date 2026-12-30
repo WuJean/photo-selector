@@ -53,6 +53,16 @@ enum PhotoPalette {
 }
 
 extension View {
+    @ViewBuilder func photoStudioChrome() -> some View {
+        #if compiler(>=6.4)
+        if #available(iOS 27.0, *) {
+            toolbarVisibility(.hidden, for: .statusBar)
+        } else { statusBarHidden(true) }
+        #else
+        statusBarHidden(true)
+        #endif
+    }
+
     func photoBackdrop() -> some View {
         background {
             PhotoAmbientBackground()
