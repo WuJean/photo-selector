@@ -100,7 +100,7 @@ struct DuoLayout<Primary: View, Secondary: View>: View {
     let primary: Primary
     let secondary: Secondary
     @ObservedObject var hinge: HingeState
-    /// The existing split layout remains the default for editors and tent mode.
+    /// The existing split layout remains the default for editors.
     var style: DuoLayoutStyle
 
     /// `hinge` comes first so the call sites can keep using trailing closures.

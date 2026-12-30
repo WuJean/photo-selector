@@ -2,7 +2,7 @@ import Foundation
 import PhotoCore
 import UIKit
 
-/// Poster production for the tent presentation.
+/// Local poster production for portfolio photographs.
 ///
 /// Every photograph is processed on its own: one artwork, one poster, one
 /// file. Nothing is ever combined into a collage.

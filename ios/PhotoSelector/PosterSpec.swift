@@ -1,10 +1,10 @@
 import CoreGraphics
 import Foundation
 
-/// Geometry of the editorial poster.
+/// Geometry of the editorial poster canvas.
 ///
-/// The poster reproduces the iPhone Duo full-screen canvas exactly and is split
-/// into two bands of strictly equal height:
+/// The poster uses the iPhone Duo canvas proportions and is split into two
+/// bands of strictly equal height:
 ///
 /// * the upper half carries the original photograph, untouched;
 /// * the lower half carries the generated artwork plus the editorial typography.
@@ -15,9 +15,9 @@ import Foundation
 /// exact boundary. Both halves stay pixel-identical in height while the aspect
 /// ratio still matches the Duo screen to the pixel.
 enum PosterSpec {
-    /// iPhone Duo full-screen size in points.
+    /// Poster canvas size in points, matching the Duo display proportions.
     static let pointSize = CGSize(width: 669, height: 951)
-    /// iPhone Duo full-screen size in device pixels.
+    /// Poster canvas size in device pixels, matching the Duo display proportions.
     static let pixelSize = CGSize(width: 2007, height: 2853)
     /// Master raster scale relative to the device pixel grid.
     static let masterScale: CGFloat = 2
@@ -33,7 +33,7 @@ enum PosterSpec {
     /// Frame of the artwork band.
     static var bottomFrame: CGRect { CGRect(x: 0, y: topHeight, width: canvasSize.width, height: bottomHeight) }
 
-    /// Aspect ratio of the Duo full-screen canvas.
+    /// Aspect ratio of the poster canvas.
     static var aspectRatio: CGFloat { pixelSize.width / pixelSize.height }
     /// The poster keeps the Duo ratio, never a generic page ratio.
     static var posterAspectRatio: CGFloat { canvasSize.width / canvasSize.height }

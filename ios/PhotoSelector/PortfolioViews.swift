@@ -8,7 +8,6 @@ struct PortfolioListView: View {
     @State private var selected = Set<String>()
     @State private var showAll = false
     @State private var selectedTab = 0
-    @State private var tent = false
 
     init(selectedTab: Int = 0) { _selectedTab = State(initialValue: selectedTab) }
 
@@ -30,16 +29,6 @@ struct PortfolioListView: View {
                     Text("待归集").tag(1)
                 }
                 .pickerStyle(.segmented)
-
-                Button { tent = true } label: {
-                    Label("帐篷模式", systemImage: "tent.2")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity, minHeight: 48)
-                }
-                .buttonStyle(.bordered)
-                .tint(PhotoPalette.accent)
-                .accessibilityIdentifier("tent-mode-button")
-                .disabled(model.state.portfolios.isEmpty)
 
                 if selectedTab == 0 {
                     if model.state.portfolios.isEmpty {
@@ -96,7 +85,6 @@ struct PortfolioListView: View {
         }
         .photoBackdrop()
         .navigationTitle("作品集")
-        .fullScreenCover(isPresented: $tent) { TentModeFlow(startWith: nil) }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("新建", systemImage: "plus") { create = true }
@@ -275,7 +263,6 @@ struct PortfolioDetailView: View {
     @State private var textEdit: Creation?
     @State private var selectedDetailTab = 0
     @State private var showGallery = false
-    @State private var tent = false
 
     var portfolio: Portfolio? { model.state.portfolios.first { $0.id == collectionID } }
     private var portfolioAssets: [LocalAsset] {
@@ -387,7 +374,6 @@ struct PortfolioDetailView: View {
         .fullScreenCover(isPresented: $collage) { NavigationStack { CollageEditor(collectionID: collectionID) } }
         .sheet(isPresented: $artwork) { NavigationStack { WritingView(collectionID: collectionID, creatingArt: true) } }
         .sheet(isPresented: $writing) { NavigationStack { WritingView(collectionID: collectionID) } }
-        .fullScreenCover(isPresented: $tent) { TentModeFlow(startWith: portfolio) }
         .sheet(isPresented: $filters) { NavigationStack { TagFilterView(assets: portfolioAssets, selected: $tags, any: $any) } }
         .sheet(item: $textEdit) { creation in NavigationStack { TextCreationEditor(creation: creation) } }
         .sheet(isPresented: Binding(get: { !sharing.isEmpty }, set: { if !$0 { sharing = [] } })) { ShareSheet(items: sharing) }
@@ -412,9 +398,6 @@ struct PortfolioDetailView: View {
                     .accessibilityLabel("生成海报").accessibilityIdentifier("generate-posters-button")
                     .disabled(portfolio.assetIDs.isEmpty || model.busy)
                 Spacer(minLength: 0)
-                Button { tent = true } label: {
-                    Image(systemName: "tent.2").frame(width: 36, height: 44)
-                }.accessibilityLabel("帐篷模式").accessibilityIdentifier("tent-mode-button")
                 Menu {
                     Button("标签筛选") { filters = true }
                     Button("查看照片墙", systemImage: "square.grid.2x2") { showGallery = true }

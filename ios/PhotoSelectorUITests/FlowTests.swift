@@ -441,58 +441,11 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(close.isHittable, "横屏关闭按钮应保持可操作")
         screenshot(isLandscape ? "横屏拼图单格编辑与操作栏" : "Duo当前视口拼图操作栏")
     }
-    /// Opening the tent mode asks for a portfolio first, then plays it.
-    func testSlideshowWaitsForSlowSource() {
-        app.launchEnvironment["PHOTO_SELECTOR_UI_SLOW_SOURCE"] = "1"
-        relaunch(empty: false)
+    func testPortfolioProducesOnePosterPerPhoto() {
         app.buttons["作品集"].tap()
-        app.buttons["帐篷模式"].tap()
-        let choice = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "tent-portfolio-")).firstMatch
-        XCTAssertTrue(choice.waitForExistence(timeout: 5))
-        choice.tap()
-        let ready = app.descendants(matching: .any)["tent-ready-photo"].firstMatch
-        XCTAssertTrue(ready.waitForExistence(timeout: 12))
-        XCTAssertEqual(ready.label, "测试照片6.jpg")
-        XCTAssertTrue(app.staticTexts["tent-counter"].label.contains("1 / 6"))
-    }
-
-    func testTentModeAsksForPortfolioAndSlideshow() {
-        app.buttons["作品集"].tap()
-        let tent = app.buttons["帐篷模式"]
-        XCTAssertTrue(tent.waitForExistence(timeout: 10), "作品集页应当有帐篷模式入口")
-        tent.tap()
-        let choice = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟旅行")).firstMatch
-        XCTAssertTrue(choice.waitForExistence(timeout: 10), "开启帐篷模式后应当先让人选择作品集")
-        screenshot("帐篷模式选择作品集")
-        choice.tap()
-        let canvas = app.descendants(matching: .any).matching(identifier: "tent-canvas").firstMatch
-        XCTAssertTrue(canvas.waitForExistence(timeout: 20), "应当进入幻灯片播放")
-        let counter = app.descendants(matching: .any).matching(identifier: "tent-counter").firstMatch
-        XCTAssertTrue(counter.waitForExistence(timeout: 10))
-        // The presentation advances on its own, so only the shape of the
-        // counter is pinned here, not the slide it happens to be on.
-        XCTAssertTrue(counter.label.contains(" / 6"), "应当显示播放进度，实际为 \(counter.label)")
-        screenshot("帐篷模式幻灯片")
-        let initial = counter.label
-        let advanced = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", initial), object: counter)
-        XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 25), .completed, "幻灯片应当自动播放下一张")
-        screenshot("帐篷模式自动播放")
-        // The poster of the current photograph is a single image, split in two
-        // equal halves.
-        app.buttons["tent-more-menu"].tap()
-        let posterAction = app.buttons["tent-poster-button"]
-        XCTAssertTrue(posterAction.waitForExistence(timeout: 5))
-        XCTAssertTrue(waitHittable(posterAction))
-        posterAction.tap()
-        let poster = app.descendants(matching: .any).matching(identifier: "poster-image").firstMatch
-        XCTAssertTrue(poster.waitForExistence(timeout: 90), "应当能查看本张照片的独立海报")
-        screenshot("帐篷模式海报")
-    }
-    /// The tent mode produces one poster per photograph; the poster is a
-    /// single image, never a collage.
-    func testTentModeProducesOnePoster() {
-        app.buttons["作品集"].tap()
+        XCTAssertFalse(app.buttons["帐篷模式"].exists)
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟旅行")).firstMatch.tap()
+        XCTAssertFalse(app.buttons["帐篷模式"].exists)
         XCTAssertTrue(app.buttons["生成海报"].waitForExistence(timeout: 10))
         app.buttons["生成海报"].tap()
         XCTAssertTrue(app.staticTexts["海报已生成"].waitForExistence(timeout: 180), "应当为每张照片各生成一张海报")
@@ -716,65 +669,9 @@ final class FlowTests: XCTestCase {
             }
         }
     }
-    /// 逐屏走一遍帐篷模式、拼图、文案与设置。
-    ///
-    /// 帐篷模式放在最前面：作品集列表的入口会先让人选作品集，而详情页的入口
-    /// 是直接进入幻灯片的，两处都要拍到。
-    func testGalleryCreationSettingsAndTent() {
+    func testGalleryCreationSettings() {
         relaunch(empty: false)
         tab("作品集")
-        let tent = app.buttons["帐篷模式"]
-        XCTAssertTrue(tent.waitForExistence(timeout: 10), "作品集页应当有帐篷模式入口")
-        tent.tap()
-        let choice = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟旅行")).firstMatch
-        XCTAssertTrue(choice.waitForExistence(timeout: 10), "开启帐篷模式后应当先让人选择作品集")
-        screenshot("16-帐篷模式-选择作品集")
-        choice.tap()
-        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "tent-canvas").firstMatch.waitForExistence(timeout: 20))
-        screenshot("17-帐篷模式-幻灯片")
-        let playback = app.buttons["tent-playback-button"]
-        XCTAssertTrue(playback.waitForExistence(timeout: 10), "播放按钮应当在帐篷侧栏中保持可用")
-        playback.tap()
-        XCTAssertTrue(app.buttons["继续播放"].waitForExistence(timeout: 5), "暂停后应当显示继续播放")
-        app.buttons["tent-playback-button"].tap()
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 5), "继续播放后应当恢复暂停状态")
-        XCTAssertFalse(app.buttons["tent-poster-button"].exists, "海报操作应收纳在次级菜单中")
-        let moreActions = app.buttons["tent-more-menu"]
-        XCTAssertTrue(moreActions.waitForExistence(timeout: 5), "次要操作菜单应当可访问")
-        moreActions.tap()
-        let currentPoster = app.buttons["tent-poster-button"]
-        XCTAssertTrue(currentPoster.waitForExistence(timeout: 5), "更多菜单应当提供当前照片海报")
-        currentPoster.tap()
-        let poster = app.descendants(matching: .any).matching(identifier: "poster-image").firstMatch
-        XCTAssertTrue(poster.waitForExistence(timeout: 90), "应当能查看本张照片的独立海报")
-        screenshot("18-帐篷模式-海报")
-        // 海报弹层用工具栏的「完成」关闭；弹层里的坐标点击会被窗口偏移算歪，
-        // 所以这里用标准点击，弹层没关掉就下拉兜底。
-        if app.buttons["完成"].firstMatch.exists {
-            app.buttons["完成"].firstMatch.tap()
-        } else {
-            app.swipeDown()
-        }
-        XCTAssertFalse(app.buttons["分享海报"].exists, "海报弹层应当已经关闭")
-        // 给整个作品集各生成一张海报：这是「每张照片一张独立海报」的完整链路。
-        moreActions.tap()
-        let allPosters = app.buttons["tent-all-posters-button"]
-        XCTAssertTrue(allPosters.waitForExistence(timeout: 10), "更多菜单应当提供「生成全部海报」")
-        forceTap(allPosters)
-        let done = app.buttons["知道了"]
-        XCTAssertTrue(done.waitForExistence(timeout: 180), "应当提示海报已生成")
-        screenshot("19-海报已生成")
-        done.tap()
-        // 退出帐篷模式。侧栏里的「关闭」不在可滚动容器里，标准点击会先去
-        // scroll-to-visible 而失败，所以按坐标点。
-        forceTap(app.buttons["关闭"])
-        // 等帐篷真的退场：浮层还在淡出时，下面的列表虽然可见却点不动。
-        let tentCounter = app.descendants(matching: .any).matching(identifier: "tent-counter").firstMatch
-        XCTAssertTrue(tentCounter.waitForNonExistence(timeout: 15), "应当已经退出帐篷模式")
-        let tentButton = app.buttons["帐篷模式"]
-        XCTAssertTrue(tentButton.waitForExistence(timeout: 10), "应当回到作品集列表")
-        XCTAssertTrue(waitHittable(tentButton), "回到作品集列表后，帐篷模式入口应当可以点")
-        // 回到列表，进入作品集详情。
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟旅行")).firstMatch.tap()
         XCTAssertTrue(app.buttons["智能拼图"].waitForExistence(timeout: 10), "应当打开作品集详情")
         app.buttons["创作"].tap()
