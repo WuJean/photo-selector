@@ -64,6 +64,31 @@ final class CollageInteractionTests: XCTestCase {
         }
     }
 
+    func testSwappingCellsMovesCropAndLockStateWithThePhoto() {
+        var first = CollageCell("portrait")
+        first.scale = 2.25
+        first.offsetX = 0.3
+        first.fit = true
+        first.locked = true
+        let second = CollageCell("landscape")
+
+        let swapped = CollageInteractionGeometry.swappingCells([first, second], first: 0, second: 1)
+
+        XCTAssertEqual(swapped[0].assetID, "landscape")
+        XCTAssertEqual(swapped[1].assetID, "portrait")
+        XCTAssertEqual(swapped[1].scale, 2.25)
+        XCTAssertEqual(swapped[1].offsetX, 0.3)
+        XCTAssertTrue(swapped[1].fit)
+        XCTAssertTrue(swapped[1].locked)
+    }
+
+    func testSwappingInvalidOrSameIndexLeavesCellsUnchanged() {
+        let cells = [CollageCell("a"), CollageCell("b")]
+
+        XCTAssertEqual(CollageInteractionGeometry.swappingCells(cells, first: 0, second: 0), cells)
+        XCTAssertEqual(CollageInteractionGeometry.swappingCells(cells, first: 0, second: 5), cells)
+    }
+
     func testRecommendationVersionRejectsEveryChangedSelectionConstraint() {
         let original = CollageRecommendationVersion(
             draftFingerprint: "draft-a",

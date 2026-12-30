@@ -265,6 +265,25 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(app.scrollViews["portfolio-photo-wall"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["智能拼图"].isHittable, "打开照片墙后作品管理操作应不可触达")
     }
+    func testCollageTemplateSurvivesClosingAndReopening() {
+        app.buttons["作品集"].tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟旅行")).firstMatch.tap()
+        app.buttons["智能拼图"].tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模板")).firstMatch.tap()
+        let grid = app.buttons["layout-grid"]
+        XCTAssertTrue(grid.waitForExistence(timeout: 4))
+        grid.tap()
+        let random = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "随机")).firstMatch
+        XCTAssertTrue(random.waitForExistence(timeout: 4))
+        random.tap()
+        let fourth = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "第 4 格")).firstMatch
+        XCTAssertTrue(fourth.waitForExistence(timeout: 4))
+        app.buttons["关闭"].firstMatch.tap()
+        app.buttons["智能拼图"].tap()
+        XCTAssertTrue(fourth.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["保存"].isEnabled)
+    }
+
     func testCollageAndSettings() {
         app.buttons["作品集"].tap()
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟旅行")).firstMatch.tap()

@@ -24,6 +24,15 @@ enum CollageInteractionGeometry {
             frame: draft.frame * Double(longEdge) / 3000
         )
     }
+
+    /// Exchanges complete photo treatments between two cells. Crop, fit, and
+    /// lock settings follow the photo while slot requirements stay in place.
+    static func swappingCells(_ cells: [CollageCell], first: Int, second: Int) -> [CollageCell] {
+        guard cells.indices.contains(first), cells.indices.contains(second), first != second else { return cells }
+        var result = cells
+        result.swapAt(first, second)
+        return result
+    }
 }
 
 enum CollageCropMath {

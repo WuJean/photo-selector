@@ -6,17 +6,18 @@ actor CollageRenderer {
         let width = draft.ratio >= 1 ? longEdge : longEdge * draft.ratio
         let height = draft.ratio >= 1 ? longEdge / draft.ratio : longEdge
         let frames = CollageInteractionGeometry.frames(draft: draft, size: CGSize(width: width, height: height))
-        var images: [UIImage?] = []
+        guard frames.count == draft.cells.count else { throw PhotoError.message("拼图模板和照片数量不一致") }
+        var images: [UIImage] = []
         for cell in draft.cells {
             if let asset = assets.first(where: { $0.id == cell.assetID }) {
                 images.append(try await media.image(asset, maxSize: Int(longEdge * 1.5), original: originals, allowNetwork: allowNetwork))
-            } else { images.append(nil) }
+            } else { throw PhotoError.message("有画格缺少照片，请先替换后再导出") }
         }
         let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
         return UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { context in
             UIColor(hex: draft.background).setFill(); context.fill(CGRect(x: 0, y: 0, width: width, height: height))
             for i in frames.indices where images.indices.contains(i) && draft.cells.indices.contains(i) {
-                guard let image = images[i] else { continue }
+                let image = images[i]
                 let f = frames[i], cell = draft.cells[i], rect = CGRect(x: f.x, y: f.y, width: f.width, height: f.height)
                 let base = cell.fit ? min(rect.width / image.size.width, rect.height / image.size.height) : max(rect.width / image.size.width, rect.height / image.size.height)
                 let size = CGSize(width: image.size.width * base * cell.scale, height: image.size.height * base * cell.scale)
@@ -46,10 +47,12 @@ struct CollageEditor: View {
 
     @State private var draft: CollageDraft
     @State private var requirements = [CollageSlot(), CollageSlot(), CollageSlot()]
-    @State private var preview: UIImage?
     @State private var activeCell = 0
     @State private var showTags = false
     @State private var showReplace = false
+    @State private var showTemplates = false
+    private enum FollowUp { case templates, replacement }
+    @State private var followUp: FollowUp?
     @State private var showSettings = false
     @State private var showTemplateNamePrompt = false
     @State private var showShare = false
@@ -61,6 +64,7 @@ struct CollageEditor: View {
     @State private var status = ""
     @State private var undoStack: [CollageSnapshot] = []
     @State private var applyingUndo = false
+    @State private var persisted = ""
 
     private let renderer = CollageRenderer()
     init(collectionID: String) {
@@ -87,11 +91,13 @@ struct CollageEditor: View {
         let slot = requirements.indices.contains(activeCell) ? requirements[activeCell] : CollageSlot()
         return candidates.filter { PhotoSearch.matches($0, slot) }
     }
-    private var renderAssets: [LocalAsset] { model.state.assets }
+    private var renderAssets: [LocalAsset] { draft.cells.compactMap { $0.assetID.flatMap { model.assetByID[$0] } } }
     private var fingerprint: String { draftFingerprint(draft) }
 
     private func draftFingerprint(_ value: CollageDraft) -> String {
-        (try? JSONEncoder().encode(value).base64EncodedString()) ?? ""
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return (try? encoder.encode(value).base64EncodedString()) ?? ""
     }
 
     private func recommendationVersion(draft value: CollageDraft, scope: Bool, candidates assets: [LocalAsset], requirements slots: [CollageSlot], configuration: AIConfiguration) -> CollageRecommendationVersion {
@@ -129,7 +135,7 @@ struct CollageEditor: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let landscape = geometry.size.width > geometry.size.height
+            let landscape = geometry.offersTwoColumns || (geometry.size.width > geometry.size.height && geometry.size.width >= 540)
             Group {
                 if landscape { landscapeLayout(size: geometry.size) }
                 else { portraitLayout(size: geometry.size) }
@@ -149,31 +155,32 @@ struct CollageEditor: View {
         }
         .onChange(of: requirements) { _, value in
             draft.requirements = value
-            persist()
         }
         .task(id: fingerprint) {
             do {
                 try await Task.sleep(for: .milliseconds(180))
                 try Task.checkCancellation()
-                // Save the editable source before rendering so an offline or
-                // temporarily inaccessible photo cannot discard the draft.
+                // The interactive canvas already displays the crop. Composite
+                // originals only on an explicit export or share.
                 persist()
-                let renderDraft = draft
-                let image = try await renderer.render(draft: renderDraft, assets: renderAssets, media: model.media, longEdge: 900, originals: false, allowNetwork: model.allowCloudDownload)
-                try Task.checkCancellation(); preview = image; persist()
             } catch is CancellationError { }
             catch { status = error.localizedDescription }
         }
         .onDisappear { persist() }
         .sheet(isPresented: $showReplace) { replacementPicker }
-        .sheet(isPresented: $showSettings) { settingsSheet }
-        .sheet(isPresented: $showShare) {
+        .sheet(isPresented: $showTemplates) { templatePicker }
+        .sheet(isPresented: $showSettings, onDismiss: {
+            if followUp == .templates { showTemplates = true }
+            if followUp == .replacement { showReplace = true }
+            followUp = nil
+        }) { settingsSheet }
+        .sheet(isPresented: $showShare, onDismiss: { shareImage = nil }) {
             if let shareImage { ShareSheet(items: [shareImage]).presentationDetents([.medium]) }
         }
         .alert("保存快捷模板", isPresented: $showTemplateNamePrompt) {
             TextField("模板名称", text: $templateName)
             Button("取消", role: .cancel) { templateName = "" }
-            Button("保存") { saveTemplate() }
+            Button("保存模板") { saveTemplate() }
                 .disabled(templateName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         } message: {
             Text("为当前布局和每格要求起一个名称。")
@@ -181,15 +188,22 @@ struct CollageEditor: View {
     }
 
     @ViewBuilder private func landscapeLayout(size: CGSize) -> some View {
-        HStack(spacing: 12) {
+        DuoWorkspace(panelWidth: min(410, max(290, size.width * 0.42))) {
             canvas
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(10)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-            ScrollView { editorControls }.frame(width: min(max(size.width * 0.30, 300), 390)).frame(maxHeight: .infinity)
-            actionRail
+                .padding(8)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
+                .padding(6)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("collage-workspace-canvas")
+        } secondary: {
+            HStack(spacing: 6) {
+                ScrollView { editorControls }
+                actionRail
+            }
+            .padding(6)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("collage-workspace-tools")
         }
-        .padding(12)
     }
 
     @ViewBuilder private func portraitLayout(size: CGSize) -> some View {
@@ -240,7 +254,7 @@ struct CollageEditor: View {
         VStack(spacing: 10) {
             railButton("关闭", symbol: "xmark", disabled: false) { persist(); dismiss() }
             railButton("撤销", symbol: "arrow.uturn.backward", disabled: undoStack.isEmpty) { undo() }
-            railButton(sharing ? "准备分享" : "分享", symbol: "square.and.arrow.up", disabled: preview == nil || sharing) { Task { await prepareShare() } }
+            railButton(sharing ? "准备分享" : "分享", symbol: "square.and.arrow.up", disabled: draft.cells.contains { $0.assetID == nil } || sharing || saving) { Task { await prepareShare() } }
             railButton(saving ? "保存中" : "保存", symbol: "square.and.arrow.down", disabled: saving || draft.cells.contains { $0.assetID == nil }) { Task { await save() } }
         }
         .padding(9)
@@ -251,7 +265,7 @@ struct CollageEditor: View {
 
     private func railButton(_ title: String, symbol: String, disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 15, weight: .semibold)).frame(width: 42, height: 42)
+            Image(systemName: symbol).font(.system(size: 15, weight: .semibold)).frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -262,13 +276,8 @@ struct CollageEditor: View {
 
     private var portraitDock: some View {
         HStack(spacing: 4) {
-            Menu {
-                ForEach(model.state.templates) { template in
-                    Button(template.name) { apply(template) }
-                }
-                Divider()
-                Button("保存当前模板") { requestTemplateName() }
-            } label: { dockItem("模板", symbol: "square.grid.2x2") }
+            Button { showTemplates = true } label: { dockItem("模板", symbol: "square.grid.2x2") }
+                .buttonStyle(.plain)
             dockButton("随机", symbol: "shuffle", action: randomize)
             dockButton("AI 搭配", symbol: "sparkles", action: { Task { await recommend() } })
             dockButton("替换", symbol: "arrow.triangle.2.circlepath", action: { showReplace = true })
@@ -307,7 +316,12 @@ struct CollageEditor: View {
                 Button { Task { await recommend() } } label: { Label("AI 搭配", systemImage: "sparkles").frame(maxWidth: .infinity, minHeight: 44) }
                     .buttonStyle(.bordered).disabled(saving)
             }
-            templateMenu
+            Button { if showSettings { followUp = .templates; showSettings = false } else { showTemplates = true } } label: {
+                Label("浏览模板", systemImage: "square.grid.2x2")
+                    .frame(maxWidth: .infinity, minHeight: 43)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
             Picker("布局", selection: Binding(get: { draft.layout }, set: setLayout)) {
                 Text("三张横图").tag("rows"); Text("三张竖图").tag("columns"); Text("一大两小").tag("hero"); Text("四宫格").tag("grid")
             }.pickerStyle(.menu)
@@ -331,16 +345,73 @@ struct CollageEditor: View {
         .padding(.vertical, 4)
     }
 
-    private var templateMenu: some View {
-        Menu {
-            ForEach(model.state.templates) { template in Button(template.name) { apply(template) } }
-            Divider()
-            Button("保存当前模板") { requestTemplateName() }
-        } label: {
-            Label("选择模板", systemImage: "square.grid.2x2")
-                .frame(maxWidth: .infinity, minHeight: 43)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
-        }.buttonStyle(.plain)
+    private var templatePicker: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), spacing: 12)], spacing: 12) {
+                        ForEach(["rows", "columns", "hero", "grid"], id: \.self) { layout in
+                            Button {
+                                setLayout(layout)
+                                showTemplates = false
+                            } label: {
+                                VStack(spacing: 8) {
+                                    CollageTemplatePreview(layout: layout).frame(width: 80, height: 98)
+                                    Text(["rows": "横向三联", "columns": "纵向三联", "hero": "主图与细节", "grid": "四宫格"][layout] ?? "")
+                                        .font(.subheadline.weight(.medium))
+                                }.frame(maxWidth: .infinity).padding(.vertical, 12)
+                                    .background(PhotoPalette.accent.opacity(draft.layout == layout ? 0.16 : 0.05), in: RoundedRectangle(cornerRadius: 16))
+                            }.buttonStyle(.plain).accessibilityIdentifier("layout-" + layout)
+                        }
+                    }
+                    Text("快捷搭配").font(.headline).frame(maxWidth: .infinity, alignment: .leading)
+                    ForEach(model.state.templates) { template in
+                        Button {
+                            apply(template)
+                            showTemplates = false
+                        } label: {
+                            HStack(spacing: 16) {
+                                CollageTemplatePreview(layout: template.layout)
+                                    .frame(width: 94, height: 116)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(template.name).font(.headline).foregroundStyle(.primary)
+                                    Text(template.layout == "rows" ? "三张横图 · 上下排列" : template.layout == "columns" ? "三张竖图 · 左右排列" : template.layout == "hero" ? "一张主图 · 两张辅助图" : "四张照片 · 2×2 排列")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    let slotSummary = template.slots.prefix(template.layout == "grid" ? 4 : 3).enumerated().compactMap { index, slot -> String? in
+                                        let value = [slot.subject, slot.distance].filter { !$0.isEmpty }.joined(separator: " · ")
+                                        return value.isEmpty ? nil : "\(index + 1)  \(value)"
+                                    }
+                                    if !slotSummary.isEmpty {
+                                        Text(slotSummary.joined(separator: "　"))
+                                            .font(.caption2).foregroundStyle(PhotoPalette.accent).lineLimit(2)
+                                    } else {
+                                        Text("每格可自由选图").font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: "arrow.right.circle.fill").foregroundStyle(PhotoPalette.accent)
+                            }
+                            .padding(12)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(.white.opacity(0.12)))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("collage-template-\(template.id)")
+                    }
+                    Button { showTemplates = false; requestTemplateName() } label: {
+                        Label("把当前布局保存为模板", systemImage: "plus")
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(16)
+            }
+            .navigationTitle("选择模板")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showTemplates = false } } }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     @ViewBuilder private var activeCellControls: some View {
@@ -349,7 +420,20 @@ struct CollageEditor: View {
                 HStack {
                     Text("第 \(activeCell + 1) 格").font(.headline)
                     Spacer()
-                    Button("替换照片") { showReplace = true }.buttonStyle(.bordered).controlSize(.small)
+                    if draft.cells.indices.contains(activeCell), draft.cells[activeCell].assetID != nil,
+                       draft.cells.indices.contains(where: { $0 != activeCell && draft.cells[$0].assetID != nil }) {
+                        Menu {
+                            ForEach(draft.cells.indices.filter { $0 != activeCell && draft.cells[$0].assetID != nil }, id: \.self) { index in
+                                Button("与第 \(index + 1) 格交换") { swapCells(activeCell, index) }
+                                    .disabled(draft.cells[activeCell].locked || draft.cells[index].locked)
+                            }
+                        } label: {
+                            Label("交换", systemImage: "arrow.left.arrow.right")
+                                .font(.caption.weight(.medium))
+                        }
+                        .accessibilityIdentifier("collage-swap-cell")
+                    }
+                    Button("替换照片") { if showSettings { followUp = .replacement; showSettings = false } else { showReplace = true } }.buttonStyle(.bordered).controlSize(.small)
                 }
                 Picker("主体", selection: Binding(get: { requirements[activeCell].subject }, set: { updateRequirement(subject: $0) })) {
                     Text("不限主体").tag("")
@@ -375,7 +459,7 @@ struct CollageEditor: View {
     private var templateSaveRow: some View {
         HStack(spacing: 8) {
             TextField("模板名称", text: $templateName).textFieldStyle(.roundedBorder)
-            Button("保存") { saveTemplate() }.buttonStyle(.bordered).disabled(templateName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("保存模板") { saveTemplate() }.buttonStyle(.bordered).disabled(templateName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 
@@ -469,14 +553,20 @@ struct CollageEditor: View {
 
     private func persist() {
         draft.requirements = requirements
-        model.perform { try model.change { state in
-            state.drafts.removeAll { $0.collectionID == collectionID }
-            state.drafts.append(draft)
-        } }
+        let version = fingerprint
+        guard persisted != version else { return }
+        do {
+            try model.change { state in
+                state.drafts.removeAll { $0.collectionID == collectionID }
+                state.drafts.append(draft)
+            }
+            persisted = version
+        } catch { status = "草稿未保存 · " + error.localizedDescription }
     }
 
     private func setLayout(_ value: String) {
         guard value != draft.layout else { return }
+        if value != "grid", draft.cells.dropFirst(3).contains(where: \.locked) { status = "请先解锁第 4 格"; return }
         rememberUndo()
         draft.layout = value
         let count = value == "grid" ? 4 : 3
@@ -499,10 +589,11 @@ struct CollageEditor: View {
     }
 
     private func apply(_ template: QuickTemplate) {
+        let count = template.layout == "grid" ? 4 : 3
+        guard !draft.cells.dropFirst(count).contains(where: \.locked) else { status = "请先解锁第 4 格"; return }
         rememberUndo()
         draft.layout = template.layout
-        let count = template.layout == "grid" ? 4 : 3
-        draft.cells = Array(repeating: CollageCell(), count: count)
+        draft.cells = Array((draft.cells + Array(repeating: CollageCell(), count: count)).prefix(count))
         requirements = Array((template.slots + Array(repeating: CollageSlot(), count: count)).prefix(count))
         activeCell = 0
     }
@@ -528,6 +619,18 @@ struct CollageEditor: View {
         showReplace = false
     }
 
+    private func swapCells(_ first: Int, _ second: Int) {
+        guard draft.cells.indices.contains(first), draft.cells.indices.contains(second) else { return }
+        guard !draft.cells[first].locked, !draft.cells[second].locked else {
+            status = "先解锁要交换的照片"
+            return
+        }
+        rememberUndo()
+        draft.cells = CollageInteractionGeometry.swappingCells(draft.cells, first: first, second: second)
+        activeCell = second
+        status = "照片已交换，构图设置随照片保留"
+    }
+
     private func saveTemplate() {
         let name = templateName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
@@ -551,23 +654,33 @@ struct CollageEditor: View {
         do {
             shareImage = try await renderer.render(draft: draft, assets: renderAssets, media: model.media, longEdge: 3000, originals: true, allowNetwork: model.allowCloudDownload)
             showShare = true
-        } catch { model.error = error.localizedDescription }
+        } catch { status = error.localizedDescription }
     }
 
     func save() async {
         saving = true; defer { saving = false }
         do {
-            let image = try await renderer.render(draft: draft, assets: renderAssets, media: model.media, longEdge: 3000, originals: true, allowNetwork: model.allowCloudDownload)
+            let snapshot = draft
+            let image = try await renderer.render(draft: snapshot, assets: renderAssets, media: model.media, longEdge: 3000, originals: true, allowNetwork: model.allowCloudDownload)
             let path = "creations/\(UUID().uuidString).jpg"
-            guard let data = image.jpegData(compressionQuality: 0.9) else { throw PhotoError.message("拼图导出失败") }
-            try data.write(to: model.media.url(path), options: .atomic)
-            try model.change { $0.creations.append(Creation(collectionID: collectionID, kind: "collage", title: "拼图", path: path, sourceIDs: draft.cells.compactMap(\.assetID))) }
+            let url = try model.media.url(path)
+            try await Task.detached(priority: .userInitiated) {
+                guard let data = image.jpegData(compressionQuality: 0.9) else { throw PhotoError.message("拼图导出失败") }
+                try data.write(to: url, options: .atomic)
+            }.value
+            do {
+                try model.change { $0.creations.append(Creation(collectionID: collectionID, kind: "collage", title: "拼图", path: path, sourceIDs: snapshot.cells.compactMap(\.assetID))) }
+            } catch {
+                try? FileManager.default.removeItem(at: url)
+                throw error
+            }
             status = "已保存到作品集创作"
-        } catch { model.error = error.localizedDescription }
+        } catch { status = error.localizedDescription }
     }
 
     func recommend() async {
         guard !saving else { return }
+        guard model.hasAnalysisService else { status = "请先在设置中配置多模态服务"; return }
         let requestDraft = draft
         let requestRequirements = requirements
         let requestCandidates = candidates
@@ -589,8 +702,8 @@ struct CollageEditor: View {
         )
         saving = true; defer { saving = false }
         do {
-            _ = try PhotoSearch.randomCombination(candidates: request.candidates, requirements: request.requirements, cells: request.draft.cells)
-            var shortlist: [LocalAsset] = []
+            let solution = try PhotoSearch.randomCombination(candidates: request.candidates, requirements: request.requirements, cells: request.draft.cells)
+            var shortlist = solution.compactMap { cell in request.candidates.first { $0.id == cell.assetID } }
             for requirement in request.requirements {
                 for asset in request.candidates.filter({ PhotoSearch.matches($0, requirement) }).shuffled().prefix(4) where !shortlist.contains(where: { $0.id == asset.id }) { shortlist.append(asset) }
             }
@@ -599,7 +712,11 @@ struct CollageEditor: View {
             }
             guard !shortlist.isEmpty else { throw PhotoError.message("当前筛选范围没有可用于 AI 搭配的照片") }
             var images: [UIImage] = []
-            for asset in shortlist { images.append(try await model.media.image(asset, maxSize: 1080, allowNetwork: model.allowCloudDownload)) }
+            for asset in shortlist.prefix(10) {
+                try Task.checkCancellation()
+                images.append(try await model.media.image(asset, maxSize: 768, allowNetwork: model.allowCloudDownload))
+            }
+            shortlist = Array(shortlist.prefix(images.count))
             guard recommendationSnapshotIsCurrent(request) else {
                 status = "选图范围或条件已变化，已忽略过期搭配"
                 return
@@ -621,13 +738,44 @@ struct CollageEditor: View {
             rememberUndo()
             for index in recommendation.ids.indices where !request.draft.cells[index].locked { draft.cells[index] = CollageCell(recommendation.ids[index]) }
             status = recommendation.reason
-        } catch { model.error = error.localizedDescription }
+        } catch { status = error.localizedDescription }
     }
 }
 
 private struct CollageSnapshot {
     var draft: CollageDraft
     var requirements: [CollageSlot]
+}
+
+private struct CollageTemplatePreview: View {
+    let layout: String
+
+    var body: some View {
+        GeometryReader { geometry in
+            let size = CollageInteractionGeometry.aspectFit(aspect: 0.78, inside: geometry.size)
+            let frames = previewFrames(size: size)
+            ZStack {
+                RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Color.primary.opacity(0.055))
+                ForEach(frames.indices, id: \.self) { index in
+                    let frame = frames[index]
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(PhotoPalette.accent.opacity(index == 0 ? 0.8 : 0.38))
+                        .frame(width: frame.width, height: frame.height)
+                        .position(x: frame.x + frame.width / 2, y: frame.y + frame.height / 2)
+                }
+            }
+            .frame(width: size.width, height: size.height)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func previewFrames(size: CGSize) -> [LayoutRect] {
+        var draft = CollageDraft(collectionID: "template-preview")
+        draft.layout = layout
+        draft.frame = 26
+        return CollageInteractionGeometry.frames(draft: draft, size: size)
+    }
 }
 
 private struct CollageRecommendationSnapshot {
@@ -650,7 +798,7 @@ private struct CollageInteractiveCanvas: View {
     @State private var pinchOrigin = 1.0
     @State private var pinchIndex: Int?
 
-    private var lookup: [String: LocalAsset] { Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) }) }
+    private var lookup: [String: LocalAsset] { Dictionary(assets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) }
 
     var body: some View {
         GeometryReader { geometry in
@@ -700,7 +848,7 @@ private struct CollageInteractiveCanvas: View {
                     .overlay {
                         VStack(spacing: 6) {
                             Image(systemName: "plus").font(.title3.weight(.medium))
-                            Text("点击后替换").font(.caption)
+                            Text("添加照片").font(.caption)
                         }.foregroundStyle(.secondary)
                     }
             }

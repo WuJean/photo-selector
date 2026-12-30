@@ -64,6 +64,10 @@ final class NativeTests: XCTestCase {
         var draft = CollageDraft(collectionID: "test"); draft.cells = assets.map { CollageCell($0.id) }; draft.watermark = "测试"
         let result = try await CollageRenderer().render(draft: draft, assets: assets, media: media, longEdge: 1200, originals: true)
         XCTAssertEqual(result.size.width, 900); XCTAssertEqual(result.size.height, 1200)
+        do {
+            _ = try await CollageRenderer().render(draft: draft, assets: Array(assets.dropLast()), media: media, longEdge: 800, originals: true)
+            XCTFail("来源消失时不能导出空白画格")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("缺少照片")) }
         XCTAssertEqual(CollageLayout.frames(layout: "grid", width: 900, height: 1200, gap: 10, frame: 20).count, 4)
     }
     func testCorruptBackupDoesNotRestore() async throws {
