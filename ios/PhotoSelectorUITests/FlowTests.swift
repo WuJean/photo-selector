@@ -104,11 +104,68 @@ final class FlowTests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
         assertGuideFitsWithoutScrolling()
     }
+    #if compiler(>=6.4.4) && targetEnvironment(simulator)
+    @available(iOS 27.1, *)
+    private func pose(_ hinge: XCUIHinge, _ degrees: CGFloat, _ name: String) {
+        hinge.angle = degrees * .pi / 180
+        RunLoop.current.run(until: Date().addingTimeInterval(1.1))
+        print("Duo pose", name, app.windows.firstMatch.frame)
+        screenshot(name)
+    }
+
+    func testDuoContinuityWhileSelecting() throws {
+        guard #available(iOS 27.3, *), let hinge = XCUIDevice.shared.hinge else { throw XCTSkip("自动切换铰链需支持 XCUIHinge 的 Duo 运行时。27.1 请用 Device Hub 选择姿态。") }
+        let initial = hinge.angle
+        defer { hinge.angle = initial }
+        pose(hinge, 0, "外屏时间线")
+        app.buttons["导入与选片"].tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟导入")).firstMatch.tap()
+        app.descendants(matching: .any)["photo-card-fixture-0"].firstMatch.tap()
+        for degrees in [0, 100, 180, 0] {
+            pose(hinge, CGFloat(degrees), "选片-\(degrees)")
+            XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片0.jpg")
+            for label in ["保留", "待定", "不要", "关闭", "撤销"] {
+                XCTAssertTrue(app.buttons[label].firstMatch.isHittable, "\(degrees)° \(label)")
+            }
+            app.buttons["保留"].tap()
+            XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片1.jpg")
+            app.buttons["撤销"].tap()
+        }
+    }
+
+    func testDuoContinuityWhileEditing() throws {
+        guard #available(iOS 27.3, *), let hinge = XCUIDevice.shared.hinge else { throw XCTSkip("自动切换铰链需支持 XCUIHinge 的 Duo 运行时。27.1 请用 Device Hub 选择姿态。") }
+        let initial = hinge.angle
+        defer { hinge.angle = initial }
+        app.buttons["作品集"].tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟旅行")).firstMatch.tap()
+        app.buttons["智能拼图"].tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "随机")).firstMatch.tap()
+        for degrees in [180, 100, 0] {
+            pose(hinge, CGFloat(degrees), "拼图-\(degrees)")
+            for label in ["关闭", "保存", "撤销", "分享"] {
+                XCTAssertTrue(app.buttons[label].firstMatch.isHittable, "\(degrees)° \(label)")
+            }
+            XCTAssertTrue(app.buttons["保存"].isEnabled)
+        }
+    }
+    #endif
+
     func testExpandedTimelineOffersPhotoPreview() throws {
         let expanded = app.descendants(matching: .any).matching(identifier: "timeline-expanded").firstMatch
-        guard expanded.waitForExistence(timeout: 5) else {
-            throw XCTSkip("本次运行是紧凑视口；在 Duo 展开模式单独验收双栏。")
+        #if compiler(>=6.4.4) && targetEnvironment(simulator)
+        if #available(iOS 27.3, *), let hinge = XCUIDevice.shared.hinge {
+            let initial = hinge.angle
+            addTeardownBlock { @MainActor in hinge.angle = initial }
+            pose(hinge, 180, "内屏时间线")
+            XCTAssertTrue(expanded.waitForExistence(timeout: 5))
+        } else if app.windows.firstMatch.frame.width < 620 {
+            throw XCTSkip("请在展开的模拟器运行此项")
         }
+        #else
+        guard expanded.waitForExistence(timeout: 5) else { throw XCTSkip("需要展开视口") }
+        #endif
+        XCTAssertTrue(expanded.waitForExistence(timeout: 5))
         let featured = app.descendants(matching: .any).matching(identifier: "timeline-featured").firstMatch
         XCTAssertTrue(featured.exists)
         let gallery = app.buttons["查看全部照片"]
@@ -156,6 +213,25 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(app.navigationBars["模拟旅行"].waitForExistence(timeout: 5)); screenshot("作品集照片墙")
         rotateToLandscape(); screenshot("展开横向照片墙")
     }
+    func testHalfOpenPhotoStripAndDecision() throws {
+        app.buttons["导入与选片"].tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟导入")).firstMatch.tap()
+        guard app.descendants(matching: .any)["duo-grid-tools"].waitForExistence(timeout: 2) else {
+            throw XCTSkip("需要 Device Hub 半展开视口")
+        }
+        app.descendants(matching: .any)["photo-card-fixture-0"].firstMatch.tap()
+        let strip = app.descendants(matching: .any)["duo-selection-strip"].firstMatch
+        XCTAssertTrue(strip.waitForExistence(timeout: 4))
+        let canvas = app.otherElements["immersive-canvas"]
+        XCTAssertFalse(canvas.frame.intersects(strip.frame))
+        app.buttons["切换到测试照片1.jpg"].tap()
+        XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片1.jpg")
+        app.buttons["保留"].tap()
+        XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片2.jpg")
+        app.buttons["撤销"].tap()
+        XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片1.jpg")
+    }
+
     func testCoarseDecisionUndoAndFine() {
         app.buttons["导入与选片"].tap()
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟导入")).firstMatch.tap()
@@ -354,6 +430,20 @@ final class FlowTests: XCTestCase {
         screenshot(isLandscape ? "横屏拼图单格编辑与操作栏" : "Duo当前视口拼图操作栏")
     }
     /// Opening the tent mode asks for a portfolio first, then plays it.
+    func testSlideshowWaitsForSlowSource() {
+        app.launchEnvironment["PHOTO_SELECTOR_UI_SLOW_SOURCE"] = "1"
+        relaunch(empty: false)
+        app.buttons["作品集"].tap()
+        app.buttons["帐篷模式"].tap()
+        let choice = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "tent-portfolio-")).firstMatch
+        XCTAssertTrue(choice.waitForExistence(timeout: 5))
+        choice.tap()
+        let ready = app.descendants(matching: .any)["tent-ready-photo"].firstMatch
+        XCTAssertTrue(ready.waitForExistence(timeout: 12))
+        XCTAssertEqual(ready.label, "测试照片6.jpg")
+        XCTAssertTrue(app.staticTexts["tent-counter"].label.contains("1 / 6"))
+    }
+
     func testTentModeAsksForPortfolioAndSlideshow() {
         app.buttons["作品集"].tap()
         let tent = app.buttons["帐篷模式"]
@@ -378,7 +468,10 @@ final class FlowTests: XCTestCase {
         // The poster of the current photograph is a single image, split in two
         // equal halves.
         app.buttons["tent-more-menu"].tap()
-        app.buttons["tent-poster-button"].tap()
+        let posterAction = app.buttons["tent-poster-button"]
+        XCTAssertTrue(posterAction.waitForExistence(timeout: 5))
+        XCTAssertTrue(waitHittable(posterAction))
+        posterAction.tap()
         let poster = app.descendants(matching: .any).matching(identifier: "poster-image").firstMatch
         XCTAssertTrue(poster.waitForExistence(timeout: 90), "应当能查看本张照片的独立海报")
         screenshot("帐篷模式海报")
@@ -412,13 +505,10 @@ final class FlowTests: XCTestCase {
         let button = app.buttons[name]
         if button.waitForExistence(timeout: 5) { button.tap() } else { XCTFail("找不到页签 \(name)") }
     }
-    /// 打开导航栏右侧边栏里的溢出菜单。
-    ///
-    /// Duo 把导航控件放进右侧边栏，溢出菜单的标签是「更多」；页面正文里自己
-    /// 画的菜单也叫「更多」，所以这里按位置区分：边栏里的在 x ≥ 395。
+    /// Use the system navigation bar when available, then the outermost menu.
     @discardableResult
     private func openRailMenu() -> Bool {
-        let rail = app.buttons.matching(NSPredicate(format: "label == %@", "更多")).allElementsBoundByIndex.first { $0.frame.minX >= 395 && $0.isHittable }
+        let rail = app.buttons.matching(NSPredicate(format: "label == %@", "更多")).allElementsBoundByIndex.filter { $0.isHittable }.max { $0.frame.midX < $1.frame.midX }
         guard let rail else { return false }
         rail.tap()
         return true
@@ -449,7 +539,7 @@ final class FlowTests: XCTestCase {
     /// 打开页面正文里的「更多」菜单。
     @discardableResult
     private func openBodyMenu() -> Bool {
-        let body = app.buttons.matching(NSPredicate(format: "label == %@", "更多")).allElementsBoundByIndex.first { $0.frame.minX < 395 && $0.isHittable }
+        let body = app.buttons.matching(NSPredicate(format: "label == %@", "更多")).allElementsBoundByIndex.filter { $0.isHittable }.min { $0.frame.midX < $1.frame.midX }
         guard let body else { return false }
         body.tap()
         return true

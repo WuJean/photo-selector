@@ -23,29 +23,16 @@ struct GradientWipeMask: ViewModifier {
 /// The tent presentation flow: ask for a portfolio first, then play it.
 struct TentModeFlow: View {
     @EnvironmentObject var model: AppModel
-    let startWith: Portfolio?
     @State private var playing: Portfolio?
-    @State private var picking = false
+    init(startWith: Portfolio?) {
+        _playing = State(initialValue: startWith)
+    }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            if let playing {
-                TentSlideshowView(portfolio: playing)
-            }
-        }
-        .onAppear {
-            if let startWith {
-                playing = startWith
-            } else {
-                picking = true
-            }
-        }
-        .sheet(isPresented: $picking) {
-            TentPortfolioPicker { portfolio in
-                picking = false
-                playing = portfolio
-            }
+        if let playing {
+            TentSlideshowView(portfolio: playing)
+        } else {
+            TentPortfolioPicker { playing = $0 }
         }
     }
 }
@@ -103,12 +90,18 @@ struct TentSlideshowView: View {
     @State private var phase: Double = 0
     @State private var photo: UIImage?
     @State private var artwork: UIImage?
-    @State private var poster: UIImage?
-    @State private var showPoster = false
+    private struct PosterPreview: Identifiable {
+        let id = UUID()
+        let image: UIImage
+        let title: String
+    }
+    @State private var poster: PosterPreview?
     @State private var artworkTask: Task<Void, Never>?
     @State private var posterTask: Task<Void, Never>?
     @State private var slideTask: Task<Void, Never>?
     @State private var paused = false
+    @State private var showingActions = false
+    @State private var loadFailed = false
 
     /// Seconds the dissolve takes.
     static let transitionDuration: Double = 4.2
@@ -123,18 +116,42 @@ struct TentSlideshowView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            DuoLayout(hinge: model.hinge) {
-                canvas
-            } secondary: {
-                rail
+            if let photo {
+                GeometryReader { proxy in
+                    Image(uiImage: photo).resizable().scaledToFill()
+                        .frame(width: proxy.size.width, height: proxy.size.height).clipped()
+                        .blur(radius: 40).overlay(.black.opacity(0.56))
+                }.ignoresSafeArea().allowsHitTesting(false)
             }
-            .modifier(HingeObserver(state: model.hinge))
+            GeometryReader { geometry in
+                if geometry.duoPanes != nil || geometry.offersTwoColumns {
+                    DuoWorkspace {
+                        canvas
+                    } secondary: {
+                        rail
+                    }
+                } else {
+                    canvas.overlay(alignment: .bottom) {
+                        HStack(spacing: 8) {
+                            Text("\(min(index + 1, assets.count)) / \(assets.count)")
+                                .font(.caption.monospacedDigit())
+                                .accessibilityIdentifier("tent-counter")
+                            playbackButton
+                            posterMenu
+                            closeButton
+                        }
+                        .padding(8).photoGlass(cornerRadius: 24)
+                        .frame(maxWidth: 520).padding(8)
+                    }
+                }
+            }
         }
+        .preferredColorScheme(.dark)
         .statusBarHidden(true)
         .onAppear { start() }
         .onDisappear { stop() }
-        .sheet(isPresented: $showPoster) {
-            NavigationStack { PosterSheet(image: poster, title: current?.name ?? "") }
+        .sheet(item: $poster) { preview in
+            NavigationStack { PosterSheet(image: preview.image, title: preview.title) }
         }
     }
 
@@ -144,7 +161,13 @@ struct TentSlideshowView: View {
         GeometryReader { geometry in
             ZStack {
                 if let photo {
-                    Image(uiImage: photo).resizable().scaledToFill().frame(width: geometry.size.width, height: geometry.size.height).clipped()
+                    Image(uiImage: photo).resizable().scaledToFit().frame(width: geometry.size.width, height: geometry.size.height).clipped()
+                        .accessibilityLabel(current?.name ?? "照片").accessibilityIdentifier("tent-ready-photo")
+                }
+                if photo == nil {
+                    if loadFailed {
+                        Button("来源不可用 · 重试") { loadArtwork() }.buttonStyle(.bordered)
+                    } else { ProgressView().accessibilityIdentifier("tent-loading") }
                 }
                 if let artwork {
                     Image(uiImage: artwork).resizable().scaledToFill().frame(width: geometry.size.width, height: geometry.size.height).clipped()
@@ -163,7 +186,7 @@ struct TentSlideshowView: View {
                         .foregroundStyle(.white.opacity(0.9))
                         .padding(.horizontal, 14).padding(.vertical, 8)
                         .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.bottom, 26)
+                        .padding(.bottom, geometry.size.height < 490 ? 88 : 92)
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
@@ -175,6 +198,17 @@ struct TentSlideshowView: View {
 
     private var rail: some View {
         VStack(spacing: 12) {
+            if let photo {
+                GeometryReader { proxy in
+                    if proxy.size.height > 64 {
+                        Image(uiImage: photo).resizable().scaledToFit()
+                            .frame(width: proxy.size.width, height: proxy.size.height)
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                            .accessibilityHidden(true)
+                    }
+                }
+                .frame(minHeight: 0, maxHeight: .infinity)
+            }
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("帐篷模式")
@@ -208,8 +242,8 @@ struct TentSlideshowView: View {
             posterMenu
         }
         .padding(11)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .photoGlass(cornerRadius: 22)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .padding(8)
     }
 
@@ -244,19 +278,7 @@ struct TentSlideshowView: View {
     }
 
     private var posterMenu: some View {
-        Menu {
-            Button(action: buildPoster) {
-                Label("查看本张海报", systemImage: "doc.richtext")
-            }
-            .accessibilityIdentifier("tent-poster-button")
-
-            Button {
-                Task { await model.generatePosters(portfolioID: portfolio.id) }
-            } label: {
-                Label("生成全部海报", systemImage: "square.stack.3d.up")
-            }
-            .accessibilityIdentifier("tent-all-posters-button")
-        } label: {
+        Button { showingActions = true } label: {
             Label("海报与更多", systemImage: "ellipsis.circle")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.primary)
@@ -265,15 +287,36 @@ struct TentSlideshowView: View {
                 .overlay(Capsule().strokeBorder(PhotoPalette.glassStroke, lineWidth: 1))
                 .contentShape(Capsule())
         }
+        .buttonStyle(.plain)
         .accessibilityLabel("海报与更多")
         .accessibilityIdentifier("tent-more-menu")
+        .popover(isPresented: $showingActions) {
+            VStack(alignment: .leading, spacing: 4) {
+                Button {
+                    showingActions = false
+                    buildPoster()
+                } label: {
+                    Label("查看本张海报", systemImage: "doc.richtext")
+                        .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                }.accessibilityIdentifier("tent-poster-button")
+                Divider()
+                Button {
+                    showingActions = false
+                    Task { await model.generatePosters(portfolioID: portfolio.id) }
+                } label: {
+                    Label("生成全部海报", systemImage: "square.stack.3d.up")
+                        .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                }.accessibilityIdentifier("tent-all-posters-button")
+            }
+            .buttonStyle(.plain).padding(14).frame(width: 232)
+            .presentationCompactAdaptation(.popover)
+        }
     }
 
     // MARK: - Playback
 
     private func start() {
         loadArtwork()
-        runSlide()
     }
 
     private func stop() {
@@ -284,11 +327,16 @@ struct TentSlideshowView: View {
 
     private func runSlide() {
         slideTask?.cancel()
+        guard !paused, artwork != nil || loadFailed else { return }
         slideTask = Task {
             guard !Task.isCancelled else { return }
-            withAnimation(.linear(duration: TentSlideshowView.transitionDuration)) { phase = 1 }
-            try? await Task.sleep(for: .seconds(TentSlideshowView.holdDuration))
+            if !loadFailed {
+                withAnimation(.linear(duration: Self.transitionDuration)) { phase = 1 }
+                try? await Task.sleep(for: .seconds(Self.transitionDuration))
+            }
+            try? await Task.sleep(for: .seconds(Self.holdDuration))
             guard !Task.isCancelled, !paused else { return }
+            if showingActions || poster != nil { runSlide(); return }
             advance()
         }
     }
@@ -300,16 +348,22 @@ struct TentSlideshowView: View {
         transaction.disablesAnimations = true
         withTransaction(transaction) { phase = 0 }
         loadArtwork()
-        runSlide()
     }
 
     private func loadArtwork() {
         guard let current else { return }
         artworkTask?.cancel()
+        slideTask?.cancel()
+        loadFailed = false
         artwork = nil
         photo = nil
         artworkTask = Task {
             do {
+                #if DEBUG
+                if ProcessInfo.processInfo.environment["PHOTO_SELECTOR_UI_SLOW_SOURCE"] == "1" {
+                    try await Task.sleep(for: .seconds(3.4))
+                }
+                #endif
                 let image = try await model.media.image(current, maxSize: 1800, allowNetwork: model.allowCloudDownload)
                 try Task.checkCancellation()
                 photo = image
@@ -317,20 +371,22 @@ struct TentSlideshowView: View {
                 try Task.checkCancellation()
                 artwork = result
             } catch {
-                if !Task.isCancelled { model.error = error.localizedDescription }
+                guard !Task.isCancelled else { return }
+                loadFailed = true
             }
+            runSlide()
         }
     }
 
     private func buildPoster() {
         guard let current else { return }
+        let number = index + 1
         posterTask?.cancel()
         posterTask = Task {
             do {
-                let rendered = try await model.poster(for: current, portfolio: portfolio, index: index + 1, total: assets.count)
+                let rendered = try await model.poster(for: current, portfolio: portfolio, index: number, total: assets.count)
                 try Task.checkCancellation()
-                poster = rendered
-                showPoster = true
+                poster = PosterPreview(image: rendered, title: current.name)
             } catch {
                 if !Task.isCancelled { model.error = error.localizedDescription }
             }
