@@ -293,3 +293,200 @@ private final class CountingPhotoProvider: PhotoKitImageProviding, @unchecked Se
 
     func cancel(_ requestID: PHImageRequestID) {}
 }
+
+final class SelectionJourneyTests: XCTestCase {
+    func testStepRoutingPrioritizesRemainingCoarseThenFineThenLibrary() {
+        let first = asset("first")
+        let second = asset("second")
+        let third = asset("third")
+        let rejected = asset("rejected")
+        var batch = ImportBatch(name: "journey")
+        let firstPhoto = BatchPhoto(first.id)
+        var secondPhoto = BatchPhoto(second.id)
+        secondPhoto.coarse = .keep
+        var thirdPhoto = BatchPhoto(third.id)
+        thirdPhoto.coarse = .pending
+        thirdPhoto.fine = .keep
+        var rejectedPhoto = BatchPhoto(rejected.id)
+        rejectedPhoto.coarse = .reject
+        rejectedPhoto.fine = .keep
+        batch.photos = [firstPhoto, secondPhoto, thirdPhoto, rejectedPhoto]
+
+        var journey = SelectionJourney(batch: batch, portfolios: [])
+        XCTAssertEqual(journey.step, .coarse)
+        XCTAssertEqual(journey.coarseLeft, 1)
+        XCTAssertEqual(journey.fineLeft, 1)
+        XCTAssertEqual(journey.eligible, 2)
+        XCTAssertEqual(journey.finalists, [third.id])
+
+        batch.photos[0].coarse = .keep
+        journey = SelectionJourney(batch: batch, portfolios: [])
+        XCTAssertEqual(journey.step, .fine)
+        XCTAssertEqual(journey.coarseLeft, 0)
+        XCTAssertEqual(journey.fineLeft, 2)
+        XCTAssertEqual(journey.eligible, 3)
+
+        batch.photos[0].fine = .reject
+        batch.photos[1].fine = .keep
+        journey = SelectionJourney(batch: batch, portfolios: [])
+        XCTAssertEqual(journey.step, .library)
+        XCTAssertEqual(journey.finalists, [second.id, third.id])
+        XCTAssertEqual(journey.unfiled, [second.id, third.id])
+    }
+
+    func testStepRoutesEmptyBatchToSourceAndNoFinalistsBackToFine() {
+        let empty = SelectionJourney(batch: ImportBatch(name: "empty"), portfolios: [])
+        XCTAssertEqual(empty.step, .source)
+
+        let photo = asset("not-finalist")
+        var batch = ImportBatch(name: "no finalists")
+        var decision = BatchPhoto(photo.id)
+        decision.coarse = .keep
+        decision.fine = .reject
+        batch.photos = [decision]
+        XCTAssertEqual(SelectionJourney(batch: batch, portfolios: []).step, .fine)
+    }
+
+    func testUnfiledAndDestinationsUseOnlyCurrentFinalists() {
+        let first = asset("first")
+        let second = asset("second")
+        let notFinalist = asset("not-finalist")
+        var batch = ImportBatch(name: "current batch")
+        var rejectedPhoto = coarseOnly(notFinalist.id)
+        rejectedPhoto.fine = .reject
+        batch.photos = [finalist(first.id), finalist(second.id), rejectedPhoto]
+
+        var firstPortfolio = Portfolio(name: "first")
+        firstPortfolio.id = "portfolio-first"
+        firstPortfolio.assetIDs = [first.id]
+        var unrelatedPortfolio = Portfolio(name: "unrelated")
+        unrelatedPortfolio.id = "portfolio-unrelated"
+        unrelatedPortfolio.assetIDs = [notFinalist.id, "from-another-batch"]
+
+        let journey = SelectionJourney(batch: batch, portfolios: [firstPortfolio, unrelatedPortfolio])
+        XCTAssertEqual(journey.finalists, [first.id, second.id])
+        XCTAssertEqual(journey.unfiled, [second.id])
+        XCTAssertEqual(journey.destinations.map(\.id), [firstPortfolio.id])
+        XCTAssertEqual(journey.step, .library)
+
+        firstPortfolio.assetIDs.append(second.id)
+        XCTAssertEqual(SelectionJourney(batch: batch, portfolios: [firstPortfolio, unrelatedPortfolio]).step, .collage)
+    }
+
+    func testFilingCreatesPortfolioWithTrimmedNameOrderedAssetsAndEarliestDate() throws {
+        let first = asset("first")
+        let second = asset("second")
+        let firstDate = Date(timeIntervalSince1970: 100)
+        let secondDate = Date(timeIntervalSince1970: 200)
+        var firstWithDate = first
+        firstWithDate.takenAt = firstDate
+        var secondWithDate = second
+        secondWithDate.takenAt = secondDate
+        var batch = ImportBatch(name: "journey")
+        batch.createdAt = Date(timeIntervalSince1970: 50)
+        batch.photos = [finalist(first.id), finalist(second.id)]
+        var state = LocalLibraryState()
+        state.assets = [firstWithDate, secondWithDate]
+        state.batches = [batch]
+
+        let portfolioID = try SelectionJourney.file(
+            [second.id, first.id], batchID: batch.id, into: nil, name: "  Summer trip  ", state: &state
+        )
+
+        let portfolio = try XCTUnwrap(state.portfolios.first)
+        XCTAssertEqual(state.portfolios.count, 1)
+        XCTAssertEqual(portfolioID, portfolio.id)
+        XCTAssertEqual(portfolio.name, "Summer trip")
+        XCTAssertEqual(portfolio.assetIDs, [first.id, second.id])
+        XCTAssertEqual(portfolio.coverID, first.id)
+        XCTAssertEqual(portfolio.date, firstDate)
+    }
+
+    func testFilingReusesPortfolioWithoutDuplicatingMembership() throws {
+        let first = asset("first")
+        let second = asset("second")
+        var batch = ImportBatch(name: "journey")
+        batch.photos = [finalist(first.id), finalist(second.id)]
+        var existing = Portfolio(name: "existing")
+        existing.id = "existing-portfolio"
+        existing.assetIDs = [first.id]
+        existing.coverID = first.id
+        var state = LocalLibraryState()
+        state.assets = [first, second]
+        state.batches = [batch]
+        state.portfolios = [existing]
+
+        let returnedID = try SelectionJourney.file(
+            [first.id, second.id], batchID: batch.id, into: existing.id, name: "ignored", state: &state
+        )
+
+        XCTAssertEqual(returnedID, existing.id)
+        XCTAssertEqual(state.portfolios.count, 1)
+        XCTAssertEqual(state.portfolios[0].assetIDs, [first.id, second.id])
+        XCTAssertEqual(state.portfolios[0].coverID, first.id)
+    }
+
+    func testFilingRejectsAnotherBatchesFinalistAndDoesNotCreatePortfolio() {
+        let current = asset("current")
+        let other = asset("other")
+        var currentBatch = ImportBatch(name: "current")
+        currentBatch.photos = [finalist(current.id)]
+        var otherBatch = ImportBatch(name: "other")
+        otherBatch.photos = [finalist(other.id)]
+        var state = LocalLibraryState()
+        state.assets = [current, other]
+        state.batches = [currentBatch, otherBatch]
+
+        XCTAssertThrowsError(try SelectionJourney.file(
+            [other.id], batchID: currentBatch.id, into: nil, name: "should not exist", state: &state
+        ))
+        XCTAssertTrue(state.portfolios.isEmpty)
+    }
+
+    func testFilingRejectsMissingBatchAssetsNonFinalistsAndDestination() {
+        let kept = asset("kept")
+        let rejected = asset("rejected")
+        let missingFromLibrary = asset("missing")
+        var batch = ImportBatch(name: "journey")
+        batch.photos = [finalist(kept.id), coarseOnly(rejected.id), finalist(missingFromLibrary.id)]
+        var state = LocalLibraryState()
+        state.assets = [kept, rejected]
+        state.batches = [batch]
+
+        XCTAssertThrowsError(try SelectionJourney.file(
+            [kept.id], batchID: "missing-batch", into: nil, name: "new", state: &state
+        ))
+        XCTAssertThrowsError(try SelectionJourney.file(
+            [rejected.id], batchID: batch.id, into: nil, name: "new", state: &state
+        ))
+        XCTAssertThrowsError(try SelectionJourney.file(
+            [missingFromLibrary.id], batchID: batch.id, into: nil, name: "new", state: &state
+        ))
+        XCTAssertThrowsError(try SelectionJourney.file(
+            [kept.id], batchID: batch.id, into: "missing-portfolio", name: "ignored", state: &state
+        ))
+        XCTAssertThrowsError(try SelectionJourney.file(
+            [kept.id, "unknown-id"], batchID: batch.id, into: nil, name: "new", state: &state
+        ))
+        XCTAssertTrue(state.portfolios.isEmpty)
+    }
+
+    private func asset(_ id: String) -> LocalAsset {
+        var asset = LocalAsset(source: .owned, sourceID: id, name: "\(id).jpg")
+        asset.id = id
+        return asset
+    }
+
+    private func finalist(_ id: String) -> BatchPhoto {
+        var photo = BatchPhoto(id)
+        photo.coarse = .keep
+        photo.fine = .keep
+        return photo
+    }
+
+    private func coarseOnly(_ id: String) -> BatchPhoto {
+        var photo = BatchPhoto(id)
+        photo.coarse = .keep
+        return photo
+    }
+}

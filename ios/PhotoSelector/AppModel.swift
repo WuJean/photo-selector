@@ -78,6 +78,11 @@ import PhotoCore
     func perform(_ action: () throws -> Void) { do { try action() } catch { self.error = error.localizedDescription } }
     /// Reports an outcome the user should read but that must not look like a failure.
     func notify(_ message: String, title: String = "提示") { error = message; alertTitle = title }
+    func startImport() throws -> String {
+        if let empty = state.batches.last, empty.photos.isEmpty { return empty.id }
+        let date = Date().formatted(.dateTime.month().day().hour().minute().locale(Locale(identifier: "zh_CN")))
+        return try createBatch(date)
+    }
     func createBatch(_ name: String) throws -> String {
         let batch = ImportBatch(name: name.isEmpty ? "新导入" : name); try change { $0.batches.append(batch) }; return batch.id
     }

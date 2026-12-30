@@ -50,21 +50,16 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(start.isHittable, "首次打开无需寻找隐藏的开始入口")
         assertGuideFitsWithoutScrolling()
         start.tap()
-        let name = app.alerts.textFields["旅行名称"]
-        XCTAssertTrue(name.waitForExistence(timeout: 5))
-        name.tap(); name.typeText("周末散步\n")
-        // Depending on the keyboard, Return either commits marked text or submits the alert.
-        if app.alerts.buttons["创建"].exists { app.alerts.buttons["创建"].tap() }
-        XCTAssertTrue(app.navigationBars["周末散步"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["从相册读取"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.buttons["从相册读取"].isHittable)
         XCTAssertTrue(app.buttons["存储卡／文件夹"].isHittable)
         screenshot("首次导入来源")
         // Duo places navigation controls in a side rail outside NavigationBar.
         let sideBack = app.buttons["BackButton"]
         if sideBack.exists { sideBack.tap() } else { app.navigationBars.buttons.firstMatch.tap() }
-        XCTAssertTrue(app.buttons["继续选片"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["继续导入"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["开始整理照片"].exists)
-        let resume = app.buttons["继续选片"]
+        let resume = app.buttons["继续导入"]
         XCTAssertTrue(resume.isHittable)
         let resumeY = resume.frame.midY
         app.swipeUp()
@@ -97,10 +92,6 @@ final class FlowTests: XCTestCase {
         assertGuideFitsWithoutScrolling()
         rotateToLandscape()
         screenshot("横向一屏引导")
-        app.buttons["开始整理照片"].tap()
-        XCTAssertTrue(app.alerts.textFields["旅行名称"].waitForExistence(timeout: 5))
-        app.alerts.buttons["取消"].tap()
-        XCTAssertTrue(app.alerts.firstMatch.waitForNonExistence(timeout: 5))
         XCUIDevice.shared.orientation = .portrait
         assertGuideFitsWithoutScrolling()
     }
@@ -196,12 +187,10 @@ final class FlowTests: XCTestCase {
         XCTAssertEqual(start.frame.midY, startY, accuracy: 2)
         screenshot("大字号横向一屏引导")
         start.tap()
-        XCTAssertTrue(app.alerts.buttons["创建"].waitForExistence(timeout: 5))
-        app.alerts.buttons["创建"].tap()
         XCTAssertTrue(app.buttons["从相册读取"].waitForExistence(timeout: 5))
         let sideBack = app.buttons["BackButton"]
         if sideBack.exists { sideBack.tap() } else { app.navigationBars.buttons.firstMatch.tap() }
-        let resume = app.buttons["继续选片"]
+        let resume = app.buttons["继续导入"]
         XCTAssertTrue(resume.waitForExistence(timeout: 5))
         XCTAssertTrue(app.windows.firstMatch.frame.contains(resume.frame))
         XCTAssertTrue(resume.isHittable)
@@ -268,13 +257,29 @@ final class FlowTests: XCTestCase {
         }
         let finish = app.buttons["immersive-finish"]
         XCTAssertTrue(finish.waitForExistence(timeout: 5))
+        XCTAssertEqual(finish.label, "进入精筛")
         finish.tap()
-        app.buttons["精筛"].tap()
         XCTAssertTrue(photo.waitForExistence(timeout: 5))
         photo.tap()
-        XCTAssertFalse(app.buttons["待定"].exists)
-        XCTAssertTrue(app.buttons["保留"].exists)
+        XCTAssertFalse(app.buttons["待定"].exists); XCTAssertTrue(app.buttons["保留"].exists)
+        XCTAssertFalse(app.buttons["上一张"].exists)
+        XCTAssertFalse(app.buttons["下一张"].exists)
         screenshot("精筛二选")
+        for index in 0...5 {
+            XCTAssertEqual(app.descendants(matching: .any)["current-photo"].firstMatch.label, "测试照片\(index).jpg")
+            app.buttons[index < 3 ? "保留" : "不要"].tap()
+        }
+        XCTAssertTrue(finish.waitForExistence(timeout: 5))
+        XCTAssertEqual(finish.label, "去入库")
+        finish.tap()
+        let file = app.buttons["journey-file"]
+        XCTAssertTrue(file.waitForExistence(timeout: 5))
+        XCTAssertEqual(file.label, "确认入库 · 3 张")
+        screenshot("本次入库")
+        file.tap()
+        XCTAssertTrue(app.buttons["开始拼图"].waitForExistence(timeout: 5))
+        app.buttons["开始拼图"].tap()
+        XCTAssertTrue(app.buttons["collage-templates"].waitForExistence(timeout: 6))
     }
     func testImmersiveDecisionControlsRemainAccessibleAfterRotation() {
         app.buttons["导入与选片"].tap()
@@ -320,6 +325,22 @@ final class FlowTests: XCTestCase {
         XCTAssertFalse(app.buttons["保留"].exists)
         XCTAssertFalse(card.exists, "筛选后不匹配的照片应离开当前列表")
     }
+    func testPortfolioCreationIncludesSelectedCandidates() {
+        app.buttons["作品集"].tap()
+        app.buttons["待归集"].tap()
+        app.switches["全部"].tap()
+        let photo = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "测试照片6.jpg")).firstMatch
+        XCTAssertTrue(photo.waitForExistence(timeout: 5))
+        photo.tap()
+        app.buttons["新建"].firstMatch.tap()
+        XCTAssertTrue(app.alerts.buttons["创建"].waitForExistence(timeout: 5))
+        app.alerts.buttons["创建"].tap()
+        let album = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "新作品集", "1 张")).firstMatch
+        XCTAssertTrue(album.waitForExistence(timeout: 5))
+        album.tap()
+        XCTAssertTrue(photo.waitForExistence(timeout: 5))
+    }
+
     func testPortfolioUsesCompactTabsAndKeepsCandidateSelection() {
         app.buttons["作品集"].tap()
         XCTAssertTrue(app.buttons["我的作品"].exists)
@@ -616,10 +637,6 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["开始整理照片"].waitForExistence(timeout: 15))
         screenshot("01-首次打开引导")
         app.buttons["开始整理照片"].tap()
-        let name = app.alerts.textFields["旅行名称"]
-        XCTAssertTrue(name.waitForExistence(timeout: 8))
-        name.tap(); name.typeText("周末散步\n")
-        if app.alerts.buttons["创建"].exists { app.alerts.buttons["创建"].tap() }
         XCTAssertTrue(app.buttons["从相册读取"].waitForExistence(timeout: 8))
         screenshot("02-首次导入来源")
         relaunch(empty: false)

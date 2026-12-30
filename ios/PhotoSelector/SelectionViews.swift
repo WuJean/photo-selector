@@ -5,18 +5,16 @@ import PhotoCore
 
 struct BatchListView: View {
     @EnvironmentObject var model: AppModel
-    @State private var name = ""
-    @State private var create = false
     @State private var destination: String?
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
-                Button { create = true } label: {
+                Button { model.perform { destination = try model.startImport() } } label: {
                     HStack(spacing: 14) {
                         Image(systemName: "plus").font(.title2.weight(.medium))
                             .frame(width: 46, height: 46).background(.white.opacity(0.18), in: Circle())
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("新建选片").font(.headline)
+                            Text("导入照片").font(.headline)
                             Text("从相册、文件或存储卡开始").font(.subheadline).opacity(0.85)
                         }
                         Spacer()
@@ -34,11 +32,6 @@ struct BatchListView: View {
             }.padding(16).frame(maxWidth: 760).frame(maxWidth: .infinity)
         }.photoBackdrop().navigationTitle("导入与选片")
             .navigationDestination(item: $destination) { BatchView(batchID: $0) }
-            .alert("新建选片", isPresented: $create) {
-                TextField("拍摄名称", text: $name)
-                Button("创建") { model.perform { destination = try model.createBatch(name); name = "" } }
-                Button("取消", role: .cancel) { name = "" }
-            }
     }
 }
 
@@ -46,10 +39,9 @@ private struct BatchResumeCard: View {
     @EnvironmentObject var model: AppModel
     let batch: ImportBatch
     var body: some View {
-        let coarse = batch.photos.filter { $0.coarse == .unseen }.count
-        let fine = batch.photos.filter { $0.admitted && $0.fine == .unseen }.count
+        let journey = SelectionJourney(batch: batch, portfolios: model.state.portfolios)
         let total = batch.photos.count
-        let eligible = batch.photos.filter(\.admitted).count
+        let eligible = journey.eligible
         let cover = batch.photos.first(where: { $0.coarse != .reject }) ?? batch.photos.first
         HStack(spacing: 16) {
             Group {
@@ -61,10 +53,10 @@ private struct BatchResumeCard: View {
             }.frame(width: 78, height: 78).background(.quaternary).clipShape(RoundedRectangle(cornerRadius: 14))
             VStack(alignment: .leading, spacing: 7) {
                 Text(batch.name).font(.headline).lineLimit(1)
-                Text(total == 0 ? "等待导入" : coarse > 0 ? "粗筛还剩 \(coarse) 张" : fine > 0 ? "精筛还剩 \(fine) 张" : "已选出 \(batch.photos.filter(\.finalist).count) 张")
+                Text(journey.nextTitle)
                     .font(.subheadline).foregroundStyle(.secondary)
                 if total > 0 {
-                    ProgressView(value: Double(total + eligible - coarse - fine), total: Double(total + eligible))
+                    ProgressView(value: Double(total + eligible - journey.coarseLeft - journey.fineLeft), total: Double(total + eligible))
                         .tint(PhotoPalette.accent)
                 }
             }
@@ -93,6 +85,15 @@ struct BatchView: View {
     @State private var showFilters = false
     @State private var collapsed = true
     @State private var restoredStage = false
+    @State private var filing = false
+    @State private var addingSource = false
+    @State private var collage: Portfolio?
+    @State private var portfolioID: String?
+    @State private var choosePortfolio = false
+    @State private var advanceAfterDismiss = false
+    private var journey: SelectionJourney {
+        SelectionJourney(batch: batch ?? ImportBatch(name: ""), portfolios: model.state.portfolios)
+    }
     @AppStorage("selection.dense") private var dense = false
     var batch: ImportBatch? { model.state.batches.first { $0.id == batchID } }
     private var stagePhotos: [LocalAsset] {
@@ -136,13 +137,30 @@ struct BatchView: View {
             .navigationTitle(batch?.name ?? "选片")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
-                guard !restoredStage, let batch else { return }
+                guard !restoredStage, batch != nil else { return }
                 restoredStage = true
-                if !batch.photos.contains(where: { $0.coarse == .unseen }), batch.photos.contains(where: { $0.admitted }) {
-                    if batch.photos.contains(where: { $0.admitted && $0.fine == .unseen }) { round = .fine }
+                if journey.step == .fine || journey.step == .library || journey.step == .collage { round = .fine }
+                filing = journey.step == .library || journey.step == .collage
+            }
+            .navigationDestination(item: $portfolioID) { PortfolioDetailView(collectionID: $0) }
+            .fullScreenCover(item: $collage) { album in
+                NavigationStack { CollageEditor(collectionID: album.id) }
+            }
+            .confirmationDialog("从哪个作品集拼图？", isPresented: $choosePortfolio) {
+                ForEach(journey.destinations) { album in Button(album.name) { collage = album } }
+            }
+            .confirmationDialog("继续导入", isPresented: $addingSource) {
+                Button("从相册读取") { importSheet = true }
+                Button("存储卡／文件夹") { reconnecting = false; fileImporter = true }
+            }
+            .onChange(of: batch?.photos.count) { old, new in
+                if (new ?? 0) > (old ?? 0), journey.coarseLeft > 0 { go(.coarse) }
+            }
+            .toolbar {
+                if !filing, batch?.photos.isEmpty == false {
+                    ToolbarItem(placement: .primaryAction) { batchMenu }
                 }
             }
-            .toolbar { ToolbarItem(placement: .primaryAction) { batchMenu } }
             .onChange(of: query) { _, _ in selected.removeAll() }.onChange(of: round) { _, _ in selected.removeAll(); multi = false; reviewed = false }
             .onChange(of: tags) { _, _ in selected.removeAll() }.onChange(of: any) { _, _ in selected.removeAll() }
             .onChange(of: focalClasses) { _, _ in selected.removeAll() }.onChange(of: orientations) { _, _ in selected.removeAll() }
@@ -152,12 +170,60 @@ struct BatchView: View {
             .fileImporter(isPresented: $fileImporter, allowedContentTypes: [.folder, .jpeg, .png, .heic, .heif], allowsMultipleSelection: true) { result in
                 handleFileImport(result)
             }
-            .fullScreenCover(item: $immersive) { asset in
-                ImmersiveView(ids: immersiveIDs, initialID: asset.id, batchID: batchID, round: round, reviewed: reviewed)
+            .fullScreenCover(item: $immersive, onDismiss: {
+                if advanceAfterDismiss {
+                    advanceAfterDismiss = false
+                    advance()
+                }
+            }) { asset in
+                ImmersiveView(ids: immersiveIDs, initialID: asset.id, batchID: batchID, round: round, reviewed: reviewed,
+                              onComplete: { advanceAfterDismiss = true }, completionTitle: nextAction)
             }
     }
 
-    private var mainContent: some View {
+    private var nextAction: String {
+        if reviewed || hasActiveFilters { return "返回列表" }
+        if journey.coarseLeft > 0 { return "继续初筛" }
+        if journey.fineLeft > 0 { return "进入精筛" }
+        return journey.finalists.isEmpty ? "回看照片" : "去入库"
+    }
+
+    private func advance() {
+        if reviewed || hasActiveFilters { return }
+        if journey.coarseLeft > 0 { go(.coarse) }
+        else if journey.fineLeft > 0 { go(.fine) }
+        else if !journey.finalists.isEmpty { go(.library) }
+        else { reviewed = true }
+    }
+
+    private func go(_ step: SelectionJourney.Step) {
+        switch step {
+        case .source: addingSource = true
+        case .coarse, .fine:
+            round = step == .fine ? .fine : .coarse
+            filing = false; reviewed = false; multi = false; selected.removeAll()
+        case .library:
+            filing = true; selected.removeAll(); multi = false
+        case .collage:
+            if journey.destinations.count == 1 { collage = journey.destinations.first }
+            else { choosePortfolio = true }
+        }
+    }
+
+    @ViewBuilder private var mainContent: some View {
+        if filing, let batch {
+            VStack(spacing: 4) {
+                phasePicker
+                BatchLibraryView(batch: batch, journey: journey, openCollage: { id in
+                    collage = model.state.portfolios.first { $0.id == id }
+                }, openPortfolio: { portfolioID = $0 })
+            }
+        } else {
+            selectionContent
+        }
+    }
+
+    private var selectionContent: some View {
         let items = photos
         let groups = SelectionPresentation.scopedGroups(items.map(\.id), groups: model.groups)
         let hidden = collapsed ? Set(groups.flatMap { $0.dropFirst() }) : []
@@ -218,7 +284,7 @@ struct BatchView: View {
                         }
                     } else if let first = items.first {
                         Button { handlePhotoTap(first) } label: {
-                            Label("开始选片", systemImage: "play.fill")
+                            Label(reviewed ? "回看" : round == .coarse ? "开始初筛" : "开始精筛", systemImage: "play.fill")
                         }
                     }
                 }.font(.subheadline.weight(.semibold)).padding(.horizontal, 14).frame(minHeight: 40)
@@ -230,12 +296,8 @@ struct BatchView: View {
     }
 
     private var phasePicker: some View {
-        Picker("阶段", selection: $round) {
-            Text("粗筛").tag(SelectionRound.coarse)
-            Text("精筛").tag(SelectionRound.fine)
-        }
-        .pickerStyle(.segmented)
-        .padding(.horizontal, 14).padding(.vertical, 8)
+        JourneySteps(active: filing ? .library : round == .coarse ? .coarse : .fine,
+                     journey: journey, choose: go)
     }
 
     private var selectionToolbar: some View {
@@ -269,6 +331,8 @@ struct BatchView: View {
                     .font(.system(size: 42, weight: .light)).foregroundStyle(PhotoPalette.accent)
                     .frame(height: 64)
                 Text("选择照片来源").font(.title2.bold())
+                Text("导入  ›  初筛  ›  精筛  ›  入库  ›  拼图")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7)
                 Button { importSheet = true } label: {
                     Label("从相册读取", systemImage: "photo.on.rectangle")
                         .frame(maxWidth: .infinity, minHeight: 52)
@@ -310,12 +374,9 @@ struct BatchView: View {
                 Button("清除筛选条件") { tags.removeAll(); query = ""; focalClasses.removeAll(); orientations.removeAll() }
             } else if reviewed {
                 Button("返回待处理") { reviewed = false }
-            } else if round == .coarse && batch?.photos.contains(where: { $0.admitted }) == true {
-                Button("进入精筛") { round = .fine }
-            } else if round == .fine && batch?.photos.contains(where: { $0.finalist }) == true {
-                NavigationLink("整理入选照片") { PortfolioListView(selectedTab: 1) }
             } else {
-                Button("回看已处理照片") { reviewed = true }
+                Button(nextAction, action: advance)
+                    .buttonStyle(.borderedProminent).foregroundStyle(PhotoPalette.onAccent)
             }
         }.padding(32).frame(maxWidth: .infinity).buttonStyle(.bordered)
     }
@@ -337,7 +398,12 @@ struct BatchView: View {
             Button("存储卡／文件夹", systemImage: "folder") { reconnecting = false; fileImporter = true }
             Button(dense ? "大图网格" : "紧凑网格", systemImage: dense ? "square.grid.2x2" : "square.grid.3x3") { dense.toggle() }
             Button(collapsed ? "全部展开" : "全部叠放") { collapsed.toggle() }
-            Button("撤销上次决定", systemImage: "arrow.uturn.backward") { model.undo() }
+            if model.state.undo.last?.batchID == batchID {
+                Button("撤销上次决定", systemImage: "arrow.uturn.backward") {
+                    model.undo()
+                    go(journey.coarseLeft > 0 ? .coarse : .fine)
+                }
+            }
             Button("重新连接来源文件夹") { reconnecting = true; fileImporter = true }
             Button("保存当前范围的离线原片") { Task { await model.copySelected(photos.map(\.id), includePhotos: true) } }
             Button("重新生成缺失预览") { model.startMediaPreparation() }

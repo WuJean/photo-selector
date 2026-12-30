@@ -126,7 +126,12 @@ struct PortfolioListView: View {
             Button("创建") {
                 model.perform {
                     let portfolio = Portfolio(name: name.isEmpty ? "新作品集" : name)
-                    try model.change { $0.portfolios.append(portfolio) }
+                    let ids = candidates.map(\.id).filter(selected.contains)
+                    try model.change { state in
+                        state.portfolios.append(portfolio)
+                        if !ids.isEmpty { try state.addToPortfolio(ids, portfolioID: portfolio.id) }
+                    }
+                    if !ids.isEmpty { selected.removeAll(); selectedTab = 0 }
                     name = ""
                 }
             }

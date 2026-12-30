@@ -202,8 +202,6 @@ struct AssetImage: View {
 struct TimelineView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var showCreateBatch = false
-    @State private var batchName = ""
     @State private var destinationBatchID: String?
     @State private var guidePage = 0
 
@@ -263,19 +261,10 @@ struct TimelineView: View {
         .photoBackdrop()
         .navigationTitle("时间线")
         .navigationDestination(item: $destinationBatchID) { BatchView(batchID: $0) }
-        .alert("给这段故事起个名字", isPresented: $showCreateBatch) {
-            TextField("旅行名称", text: $batchName)
-            Button("创建") {
-                let name = batchName.trimmingCharacters(in: .whitespacesAndNewlines)
-                model.perform {
-                    destinationBatchID = try model.createBatch(name)
-                    batchName = ""
-                }
-            }
-            Button("取消", role: .cancel) { batchName = "" }
-        } message: {
-            Text("先创建一个空批次。照片只会在你选择相册或文件夹后读取。")
-        }
+    }
+
+    private func startImport() {
+        model.perform { destinationBatchID = try model.startImport() }
     }
 
     private var compactTimeline: some View {
@@ -374,8 +363,8 @@ struct TimelineView: View {
                 .fixedSize(horizontal: false, vertical: true)
             HStack(alignment: .top, spacing: 8) {
                 onboardingTile(number: "01", symbol: "photo.on.rectangle.angled", title: "选择照片来源")
-                onboardingTile(number: "02", symbol: "heart.text.square", title: "完成粗选与精挑")
-                onboardingTile(number: "03", symbol: "rectangle.stack", title: "整理成作品集")
+                onboardingTile(number: "02", symbol: "heart.text.square", title: "初筛与精筛")
+                onboardingTile(number: "03", symbol: "rectangle.stack", title: "入库与拼图")
             }
             startOrganizingButton
         }
@@ -414,7 +403,7 @@ struct TimelineView: View {
                         .font(.title3.weight(.semibold))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text(["选择照片来源", "完成粗选与精挑", "整理成作品集"][guidePage])
+                Text(["选择照片来源", "初筛与精筛", "入库与拼图"][guidePage])
                     .font(.title3.weight(.semibold))
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
@@ -528,9 +517,9 @@ struct TimelineView: View {
         VStack(spacing: 0) {
             onboardingStep(number: "01", symbol: "photo.on.rectangle.angled", title: "选择照片来源", detail: "从系统相册或存储卡导入", showsDetail: showsDetails)
             onboardingDivider
-            onboardingStep(number: "02", symbol: "heart.text.square", title: "完成粗选与精挑", detail: "一步步留下最喜欢的照片", showsDetail: showsDetails)
+            onboardingStep(number: "02", symbol: "heart.text.square", title: "初筛与精筛", detail: "初筛留住可能，精筛决定入选", showsDetail: showsDetails)
             onboardingDivider
-            onboardingStep(number: "03", symbol: "rectangle.stack", title: "整理成作品集", detail: "添加地点、诗句，再看照片墙", showsDetail: showsDetails)
+            onboardingStep(number: "03", symbol: "rectangle.stack", title: "入库与拼图", detail: "加入作品集，挑选模板拼图", showsDetail: showsDetails)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 4)
@@ -571,7 +560,7 @@ struct TimelineView: View {
     }
 
     private var startOrganizingButton: some View {
-        Button { showCreateBatch = true } label: {
+        Button { startImport() } label: {
             HStack(spacing: 10) {
                 Text("开始整理照片")
                 Image(systemName: "arrow.right")
@@ -582,7 +571,7 @@ struct TimelineView: View {
         }
         .buttonStyle(.borderedProminent).foregroundStyle(PhotoPalette.onAccent)
         .controlSize(.large)
-        .accessibilityHint("先创建一个批次，再选择相册或存储卡中的照片")
+        .accessibilityHint("选择相册、文件夹或存储卡")
     }
 
     private func returningCompactHome(for batch: ImportBatch, availableHeight: CGFloat) -> some View {
@@ -621,7 +610,7 @@ struct TimelineView: View {
 
             batchSummary(batch, compact: compact)
             continueBatchButton(batch)
-            newBatchButton
+            if !batch.photos.isEmpty { newBatchButton }
         }
         .padding(compact ? 16 : 20)
         .photoGlass(cornerRadius: 28)
@@ -667,7 +656,7 @@ struct TimelineView: View {
             VStack(alignment: .leading, spacing: 12) {
                 batchSummary(batch, compact: compact)
                 continueBatchButton(batch)
-                newBatchButton
+                if !batch.photos.isEmpty { newBatchButton }
             }
             .padding(20)
             .photoGlass(cornerRadius: 28)
@@ -679,7 +668,7 @@ struct TimelineView: View {
         VStack(alignment: .leading, spacing: 10) {
             batchSummary(batch, compact: true)
             continueBatchButton(batch)
-            newBatchButton
+            if !batch.photos.isEmpty { newBatchButton }
         }
         .padding(14)
         .photoGlass(cornerRadius: 26)
@@ -690,7 +679,7 @@ struct TimelineView: View {
             Text(batch.name)
                 .font(compact ? .headline : .title3.weight(.semibold))
                 .lineLimit(2)
-            Text("\(batch.photos.count) 张照片 · 创建于 \(batch.createdAt.formatted(date: .abbreviated, time: .omitted))")
+            Text(SelectionJourney(batch: batch, portfolios: model.state.portfolios).nextTitle)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -700,7 +689,7 @@ struct TimelineView: View {
 
     private func continueBatchButton(_ batch: ImportBatch) -> some View {
         Button { destinationBatchID = batch.id } label: {
-            Label("继续选片", systemImage: "arrow.right")
+            Label(batch.photos.isEmpty ? "继续导入" : "继续选片", systemImage: "arrow.right")
                 .frame(maxWidth: .infinity)
                 .frame(minHeight: 50)
         }
@@ -708,7 +697,7 @@ struct TimelineView: View {
     }
 
     private var newBatchButton: some View {
-        Button("新建导入批次") { showCreateBatch = true }
+        Button("导入新照片") { startImport() }
             .font(.subheadline.weight(.medium))
             .frame(maxWidth: .infinity)
     }
