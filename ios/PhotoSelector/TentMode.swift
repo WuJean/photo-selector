@@ -105,6 +105,7 @@ struct TentSlideshowView: View {
     @State private var artwork: UIImage?
     @State private var poster: UIImage?
     @State private var showPoster = false
+    @State private var artworkTask: Task<Void, Never>?
     @State private var posterTask: Task<Void, Never>?
     @State private var slideTask: Task<Void, Never>?
     @State private var paused = false
@@ -115,7 +116,7 @@ struct TentSlideshowView: View {
     static let holdDuration: Double = 2.6
 
     private var assets: [LocalAsset] {
-        portfolio.assetIDs.compactMap { id in model.state.assets.first { $0.id == id } }
+        portfolio.assetIDs.compactMap { model.assetByID[$0] }
     }
     private var current: LocalAsset? { assets.indices.contains(index) ? assets[index] : nil }
 
@@ -276,6 +277,7 @@ struct TentSlideshowView: View {
     }
 
     private func stop() {
+        artworkTask?.cancel()
         slideTask?.cancel()
         posterTask?.cancel()
     }
@@ -303,14 +305,20 @@ struct TentSlideshowView: View {
 
     private func loadArtwork() {
         guard let current else { return }
+        artworkTask?.cancel()
         artwork = nil
         photo = nil
-        Task {
-            let loadedImage = try? await model.media.image(current, maxSize: 1800, allowNetwork: model.allowCloudDownload)
-            let generatedImage = await model.artwork(for: current, photo: loadedImage)
-            guard !Task.isCancelled else { return }
-            photo = loadedImage
-            artwork = generatedImage
+        artworkTask = Task {
+            do {
+                let image = try await model.media.image(current, maxSize: 1800, allowNetwork: model.allowCloudDownload)
+                try Task.checkCancellation()
+                photo = image
+                let result = await model.artwork(for: current, photo: image)
+                try Task.checkCancellation()
+                artwork = result
+            } catch {
+                if !Task.isCancelled { model.error = error.localizedDescription }
+            }
         }
     }
 
@@ -318,10 +326,14 @@ struct TentSlideshowView: View {
         guard let current else { return }
         posterTask?.cancel()
         posterTask = Task {
-            let rendered = await model.poster(for: current, portfolio: portfolio, index: index + 1, total: assets.count)
-            guard !Task.isCancelled else { return }
-            poster = rendered
-            showPoster = true
+            do {
+                let rendered = try await model.poster(for: current, portfolio: portfolio, index: index + 1, total: assets.count)
+                try Task.checkCancellation()
+                poster = rendered
+                showPoster = true
+            } catch {
+                if !Task.isCancelled { model.error = error.localizedDescription }
+            }
         }
     }
 }

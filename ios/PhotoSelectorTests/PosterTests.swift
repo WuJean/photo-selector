@@ -172,18 +172,38 @@ final class AIConfigurationTests: XCTestCase {
         XCTAssertTrue(ImageGeneration.isConfigured(config: config, key: "secret"))
         config.imageBaseURL = "http://images.example.com/v1"
         XCTAssertFalse(ImageGeneration.isConfigured(config: config, key: "secret"), "明文地址不得视为可用")
+        config.imageBaseURL = "https://user:pass@images.example.com/v1"
+        XCTAssertFalse(ImageGeneration.isConfigured(config: config, key: "secret"), "服务地址不得内嵌认证信息")
+        config.imageBaseURL = "https://images.example.com/v1?token=secret"
+        XCTAssertFalse(ImageGeneration.isConfigured(config: config, key: "secret"), "服务地址不得包含查询参数")
         config.imageBaseURL = "https://images.example.com/v1"
         config.imageEnabled = false
         XCTAssertFalse(ImageGeneration.isConfigured(config: config, key: "secret"))
     }
 
-    /// The prompt asks for one abstract image, never a collage.
-    func testPosterPromptAsksForASingleAbstractImage() {
-        var asset = LocalAsset(source: .owned, sourceID: "x", name: "a.jpg")
-        asset.analysis = PhotoAnalysis(subject: "风景", distance: "远景", extras: ["自然"], description: "海边日落", model: "fixture")
-        let prompt = ImageGeneration.posterPrompt(for: asset)
-        XCTAssertTrue(prompt.contains("no collage"))
-        XCTAssertTrue(prompt.contains("one image only"))
-        XCTAssertTrue(prompt.contains("海边日落"))
+    /// The prompt reflects a collection concept and requests one abstract
+    /// artwork without copying photos, people or recognizable objects.
+    func testLargePortfolioUsesRepresentativeDescriptionsWithoutSourceFiles() throws {
+        let assets = (0..<3000).map { i -> LocalAsset in
+            var item = LocalAsset(source: .photos, sourceID: "private-id", name: "private-name.jpg")
+            item.analysis = PhotoAnalysis(subject: "风景", distance: "远景", extras: [i == 200 ? "城市" : "海边"], description: "场景 \(i)", model: "fixture")
+            return item
+        }
+        let portfolio = Portfolio(name: "旅途")
+        let prompt = try AlbumInspiration.prompt(portfolio: portfolio, assets: assets, direction: "剪纸")
+        XCTAssertTrue(prompt.contains("剪纸") && prompt.contains("场景 0") && prompt.contains("场景 2999"))
+        XCTAssertTrue(prompt.contains("城市"))
+        XCTAssertFalse(prompt.contains("private-"))
+        XCTAssertLessThan(prompt.count, 3000)
+        XCTAssertThrowsError(try AlbumInspiration.prompt(portfolio: portfolio, assets: [], direction: " "))
+    }
+
+    func testPortfolioPromptRequestsOneAbstractArtworkFromText() {
+        let prompt = ImageGeneration.portfolioPrompt(concept: "潮汐留下的蓝色", description: "海边旅程，安静而开阔", tags: ["海边", "日落"])
+        XCTAssertTrue(prompt.contains("潮汐留下的蓝色"))
+        XCTAssertTrue(prompt.contains("海边旅程"))
+        XCTAssertTrue(prompt.contains("海边、日落"))
+        XCTAssertTrue(prompt.contains("不重现或拼贴任何原始照片"))
+        XCTAssertTrue(prompt.contains("单幅抽象图"))
     }
 }

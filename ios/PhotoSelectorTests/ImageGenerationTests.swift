@@ -74,7 +74,7 @@ final class ImageGenerationTests: XCTestCase {
     func testGenerationDecodesTheReturnedImage() async throws {
         let payload = #"{"data":[{"b64_json":"\#(sampleBase64())"}]}"#.data(using: .utf8)!
         ImageEndpointStub.replies["/v1/images/generations"] = ImageEndpointStub.Reply(status: 200, body: payload)
-        let result = try await client().generate(prompt: "抽象渐变", reference: nil, size: "1024x1024", config: configuration(), key: "secret")
+        let result = try await client().generate(prompt: "抽象渐变", size: "1024x1024", config: configuration(), key: "secret")
         XCTAssertEqual(result.image.size.width, 8)
         XCTAssertEqual(result.image.size.height, 8)
         let request = try XCTUnwrap(ImageEndpointStub.captured.first { $0.url == "/v1/images/generations" })
@@ -86,41 +86,25 @@ final class ImageGenerationTests: XCTestCase {
         XCTAssertEqual(body["n"] as? Int, 1, "一次只能请求一张图")
     }
 
-    /// A service without an edit endpoint still works: the client falls back
-    /// to plain generation instead of failing.
-    func testMissingEditEndpointFallsBackToGeneration() async throws {
-        ImageEndpointStub.replies["/v1/images/edits"] = ImageEndpointStub.Reply(status: 404, body: Data("no edits".utf8))
+    /// Artwork requests use only the text generation endpoint, so a reference
+    /// photo can never be included in an image-generation request.
+    func testGenerationNeverUploadsReferencePhotos() async throws {
         let payload = #"{"data":[{"b64_json":"\#(sampleBase64())"}]}"#.data(using: .utf8)!
         ImageEndpointStub.replies["/v1/images/generations"] = ImageEndpointStub.Reply(status: 200, body: payload)
-        let reference = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32)).image { context in
-            UIColor.green.setFill(); context.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
-        }
-        let result = try await client().generate(prompt: "抽象渐变", reference: reference, size: "1024x1024", config: configuration(), key: "secret")
+        let result = try await client().generate(prompt: "图集主题摘要", size: "1024x1024", config: configuration(), key: "secret")
         XCTAssertEqual(result.image.size.width, 8)
-        XCTAssertTrue(ImageEndpointStub.captured.contains { $0.url == "/v1/images/generations" })
-    }
-
-    /// An edit request carries the reference photograph so the artwork stays
-    /// tied to that one picture.
-    func testEditRequestCarriesTheReferenceImage() async throws {
-        let payload = #"{"data":[{"b64_json":"\#(sampleBase64())"}]}"#.data(using: .utf8)!
-        ImageEndpointStub.replies["/v1/images/edits"] = ImageEndpointStub.Reply(status: 200, body: payload)
-        let reference = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32)).image { context in
-            UIColor.green.setFill(); context.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
-        }
-        _ = try await client().generate(prompt: "抽象渐变", reference: reference, size: "1024x1024", config: configuration(), key: "secret")
-        let request = try XCTUnwrap(ImageEndpointStub.captured.first { $0.url == "/v1/images/edits" })
-        let body = String(decoding: request.body, as: UTF8.self)
-        XCTAssertTrue(body.contains("name=\"image\""), "编辑请求必须带上参考图")
-        XCTAssertTrue(body.contains("name=\"model\""))
-        XCTAssertTrue(body.contains("image-model"))
+        XCTAssertEqual(ImageEndpointStub.captured.map(\.url), ["/v1/images/generations"])
+        let request = try XCTUnwrap(ImageEndpointStub.captured.first)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual(body["prompt"] as? String, "图集主题摘要")
+        XCTAssertNil(body["image"])
     }
 
     /// A rejected key is reported as such and never as a generic failure.
     func testUnauthorizedIsReportedSeparately() async throws {
         ImageEndpointStub.replies["/v1/images/generations"] = ImageEndpointStub.Reply(status: 401, body: Data())
         do {
-            _ = try await client().generate(prompt: "抽象渐变", reference: nil, size: "1024x1024", config: configuration(), key: "secret")
+            _ = try await client().generate(prompt: "抽象渐变", size: "1024x1024", config: configuration(), key: "secret")
             XCTFail("应当抛出鉴权失败")
         } catch let failure as ImageGeneration.Failure {
             guard case .unauthorized = failure else { return XCTFail("错误类型不对：\(failure)") }
@@ -131,7 +115,7 @@ final class ImageGenerationTests: XCTestCase {
     func testThrottlingKeepsTheRetryDelay() async throws {
         ImageEndpointStub.replies["/v1/images/generations"] = ImageEndpointStub.Reply(status: 429, body: Data(), headers: ["Retry-After": "42"])
         do {
-            _ = try await client().generate(prompt: "抽象渐变", reference: nil, size: "1024x1024", config: configuration(), key: "secret")
+            _ = try await client().generate(prompt: "抽象渐变", size: "1024x1024", config: configuration(), key: "secret")
             XCTFail("应当抛出限流")
         } catch let failure as ImageGeneration.Failure {
             guard case .throttled(let seconds) = failure else { return XCTFail("错误类型不对：\(failure)") }
@@ -144,7 +128,7 @@ final class ImageGenerationTests: XCTestCase {
         var config = configuration()
         config.imageEnabled = false
         do {
-            _ = try await client().generate(prompt: "抽象渐变", reference: nil, size: "1024x1024", config: config, key: "secret")
+            _ = try await client().generate(prompt: "抽象渐变", size: "1024x1024", config: config, key: "secret")
             XCTFail("应当拒绝未配置的服务")
         } catch let failure as ImageGeneration.Failure {
             guard case .notConfigured = failure else { return XCTFail("错误类型不对：\(failure)") }

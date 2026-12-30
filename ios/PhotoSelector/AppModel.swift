@@ -26,10 +26,11 @@ import PhotoCore
     let imageGeneration: ImageGeneration
     /// Shared hinge posture so every screen reacts to the same fold.
     let hinge = HingeState()
-    /// Generated artwork, cached per photograph.
-    var artworkCache: [String: UIImage] = [:]
-    /// Rendered posters, cached per photograph and portfolio.
-    var posterCache: [String: UIImage] = [:]
+    let artworkCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 6
+        return cache
+    }()
     private(set) lazy var assetByID = Dictionary(state.assets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     private let prepareAsset: MediaPreparer
     private let loadImage: ImageLoader

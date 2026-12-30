@@ -80,10 +80,12 @@ private final class MockAIProtocol: URLProtocol {
     static var status = 200
     static var payload = ""
     static var calls = 0
+    static var requestBodies: [Data] = []
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         Self.calls += 1
+        Self.requestBodies.append(ImageEndpointStub.body(of: request))
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: nil, headerFields: [:])!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(Self.payload.utf8)); client?.urlProtocolDidFinishLoading(self)
     }
@@ -97,13 +99,16 @@ extension NativeTests {
         MockAIProtocol.status = 401; MockAIProtocol.calls = 0
         do { _ = try await service.response(prompt: "test", images: [], config: config, key: "test-only-key"); XCTFail("Authentication must fail") } catch Intelligence.Failure.unauthorized {} catch { XCTFail("\(error)") }
         XCTAssertEqual(MockAIProtocol.calls, 1)
-        MockAIProtocol.status = 200; MockAIProtocol.calls = 0
+        MockAIProtocol.status = 200; MockAIProtocol.calls = 0; MockAIProtocol.requestBodies = []
         let invalid = "{\"subject\":\"库外标签\",\"distance\":\"远景\",\"extras\":[],\"description\":\"山峰\"}"
         MockAIProtocol.payload = String(data: try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": invalid]]]]), encoding: .utf8)!
         let image = UIGraphicsImageRenderer(size: CGSize(width: 10, height: 10)).image { c in UIColor.red.setFill(); c.fill(CGRect(x: 0, y: 0, width: 10, height: 10)) }
         MockAIProtocol.calls = 0
         do { _ = try await service.analyze(image, tags: LibraryTag.defaults, config: config, key: "test-only-key"); XCTFail("Invalid label must fail") } catch {}
         XCTAssertEqual(MockAIProtocol.calls, 2)
+        let request = try XCTUnwrap(MockAIProtocol.requestBodies.first)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request) as? [String: Any])
+        XCTAssertEqual(body["max_tokens"] as? Int, 500, "图片分类输出应限制长度，减少无效生成")
         config.baseURL = "http://insecure.example/v1"; MockAIProtocol.calls = 0
         do { _ = try await service.response(prompt: "test", images: [], config: config, key: "test-only-key"); XCTFail("HTTP must fail") } catch {}
         XCTAssertEqual(MockAIProtocol.calls, 0)

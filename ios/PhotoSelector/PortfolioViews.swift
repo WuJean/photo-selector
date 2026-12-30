@@ -10,12 +10,14 @@ struct PortfolioListView: View {
     @State private var selectedTab = 0
     @State private var tent = false
 
+    init(selectedTab: Int = 0) { _selectedTab = State(initialValue: selectedTab) }
+
     var candidates: [LocalAsset] {
-        model.state.assets.filter { asset in
-            model.state.isFinalist(asset.id) && (showAll || !model.state.portfolios.contains { $0.assetIDs.contains(asset.id) })
-        }
+        let finalists = Set(model.state.batches.flatMap { $0.photos.filter(\.finalist).map(\.assetID) })
+        let assigned = showAll ? [] : Set(model.state.portfolios.flatMap(\.assetIDs))
+        return model.state.assets.filter { finalists.contains($0.id) && !assigned.contains($0.id) }
     }
-    private var hasFinalists: Bool { model.state.assets.contains { model.state.isFinalist($0.id) } }
+    private var hasFinalists: Bool { model.state.batches.contains { $0.photos.contains(where: \.finalist) } }
 
     private let portfolioColumns = [GridItem(.adaptive(minimum: 158, maximum: 340), spacing: 14)]
     private let photoColumns = [GridItem(.adaptive(minimum: 142), spacing: 10)]
@@ -38,8 +40,6 @@ struct PortfolioListView: View {
                 .tint(PhotoPalette.accent)
                 .accessibilityIdentifier("tent-mode-button")
                 .disabled(model.state.portfolios.isEmpty)
-                Text("帐篷模式会先让你选择一个作品集，然后自动播放其中的照片。")
-                    .font(.caption).foregroundStyle(.secondary)
 
                 if selectedTab == 0 {
                     if model.state.portfolios.isEmpty {
@@ -158,7 +158,7 @@ private struct PortfolioCoverCard: View {
     private var cover: LocalAsset? {
         let coverID = portfolio.coverID ?? portfolio.assetIDs.first
         guard let coverID else { return nil }
-        return model.state.assets.first { $0.id == coverID }
+        return model.assetByID[coverID]
     }
 
     var body: some View {
@@ -265,6 +265,7 @@ struct PortfolioDetailView: View {
     @State private var edit = false
     @State private var collage = false
     @State private var writing = false
+    @State private var artwork = false
     @State private var query = ""
     @State private var tags = Set<String>()
     @State private var any = false
@@ -278,7 +279,7 @@ struct PortfolioDetailView: View {
 
     var portfolio: Portfolio? { model.state.portfolios.first { $0.id == collectionID } }
     private var portfolioAssets: [LocalAsset] {
-        (portfolio?.assetIDs ?? []).compactMap { id in model.state.assets.first { $0.id == id } }
+        (portfolio?.assetIDs ?? []).compactMap { model.assetByID[$0] }
     }
     var photos: [LocalAsset] {
         PhotoSearch.filter(portfolioAssets, keyword: query, tags: Array(tags), any: any)
@@ -292,44 +293,7 @@ struct PortfolioDetailView: View {
                 if let portfolio {
                     portfolioMetadata(portfolio)
 
-                    HStack(spacing: 8) {
-                        Button("智能拼图", systemImage: "square.grid.2x2") { collage = true }
-                            .buttonStyle(.bordered)
-                            .accessibilityLabel("智能拼图")
-                            .frame(maxWidth: .infinity)
-                        Button("生成文案", systemImage: "text.quote") { writing = true }
-                            .buttonStyle(.bordered)
-                            .accessibilityLabel("生成文案")
-                            .frame(maxWidth: .infinity)
-                        Menu {
-                            Button("标签筛选") { filters = true }
-                            Button("查看照片墙", systemImage: "square.grid.2x2") { showGallery = true }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .frame(width: 30, height: 34)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityLabel("更多")
-                    }
-                    .tint(PhotoPalette.accent)
-
-                    HStack(spacing: 8) {
-                        Button { tent = true } label: {
-                            Label("帐篷模式", systemImage: "tent.2").frame(maxWidth: .infinity, minHeight: 34)
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier("tent-mode-button")
-                        Button { Task { await model.generatePosters(portfolioID: collectionID) } } label: {
-                            Label("生成海报", systemImage: "doc.richtext").frame(maxWidth: .infinity, minHeight: 34)
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier("generate-posters-button")
-                        .disabled(portfolio.assetIDs.isEmpty)
-                    }
-                    .tint(PhotoPalette.accent)
-                    Text("每张照片都会单独生成一张海报，上下两半等高，不会拼贴。")
-                        .font(.caption).foregroundStyle(.secondary)
+                    studioActions(portfolio)
 
                     Picker("作品集内容", selection: $selectedDetailTab) {
                         Text("照片").tag(0)
@@ -420,12 +384,45 @@ struct PortfolioDetailView: View {
         .sheet(isPresented: $edit) {
             if let portfolio { NavigationStack { PortfolioEditor(portfolio: portfolio) } }
         }
-        .sheet(isPresented: $collage) { NavigationStack { CollageEditor(collectionID: collectionID) } }
+        .fullScreenCover(isPresented: $collage) { NavigationStack { CollageEditor(collectionID: collectionID) } }
+        .sheet(isPresented: $artwork) { NavigationStack { WritingView(collectionID: collectionID, creatingArt: true) } }
         .sheet(isPresented: $writing) { NavigationStack { WritingView(collectionID: collectionID) } }
         .fullScreenCover(isPresented: $tent) { TentModeFlow(startWith: portfolio) }
         .sheet(isPresented: $filters) { NavigationStack { TagFilterView(assets: portfolioAssets, selected: $tags, any: $any) } }
         .sheet(item: $textEdit) { creation in NavigationStack { TextCreationEditor(creation: creation) } }
         .sheet(isPresented: Binding(get: { !sharing.isEmpty }, set: { if !$0 { sharing = [] } })) { ShareSheet(items: sharing) }
+    }
+
+    private func studioActions(_ portfolio: Portfolio) -> some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Button { collage = true } label: {
+                    Label("智能拼图", systemImage: "square.grid.2x2.fill")
+                        .font(.headline).frame(maxWidth: .infinity, minHeight: 44)
+                }.buttonStyle(.borderedProminent).foregroundStyle(PhotoPalette.onAccent).accessibilityLabel("智能拼图")
+                Button { artwork = true } label: {
+                    Label("创意图", systemImage: "sparkles").frame(maxWidth: .infinity, minHeight: 44)
+                }.buttonStyle(.bordered).accessibilityLabel("创意图")
+            }
+            HStack(spacing: 12) {
+                Button("生成文案", systemImage: "text.quote") { writing = true }
+                    .accessibilityLabel("生成文案")
+                Spacer(minLength: 0)
+                Button("生成海报", systemImage: "doc.richtext") { Task { await model.generatePosters(portfolioID: collectionID) } }
+                    .accessibilityLabel("生成海报").accessibilityIdentifier("generate-posters-button")
+                    .disabled(portfolio.assetIDs.isEmpty || model.busy)
+                Spacer(minLength: 0)
+                Button { tent = true } label: {
+                    Image(systemName: "tent.2").frame(width: 36, height: 44)
+                }.accessibilityLabel("帐篷模式").accessibilityIdentifier("tent-mode-button")
+                Menu {
+                    Button("标签筛选") { filters = true }
+                    Button("查看照片墙", systemImage: "square.grid.2x2") { showGallery = true }
+                } label: {
+                    Image(systemName: "ellipsis.circle").frame(width: 36, height: 44)
+                }.accessibilityLabel("更多")
+            }.font(.subheadline.weight(.medium)).buttonStyle(.borderless)
+        }.tint(PhotoPalette.accent)
     }
 
     @ViewBuilder
@@ -476,7 +473,7 @@ struct PortfolioDetailView: View {
     private func creationCard(_ creation: Creation) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
-                Label(creation.title, systemImage: creation.kind == "text" ? "text.quote" : "square.grid.2x2")
+                Label(creation.title, systemImage: creation.kind == "text" ? "text.quote" : creation.kind == "art" ? "sparkles" : creation.kind == "poster" ? "doc.richtext" : "square.grid.2x2")
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(2)
                 Spacer(minLength: 8)
@@ -485,10 +482,8 @@ struct PortfolioDetailView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if let path = creation.path, let url = try? model.media.url(path), let image = UIImage(contentsOfFile: url.path) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
+            if let path = creation.path, let url = try? model.media.url(path) {
+                AssetImage(asset: creation.displayAsset(path: path), size: 900)
                     .frame(maxWidth: .infinity)
                     .frame(maxHeight: 320)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -550,13 +545,13 @@ struct PortfolioEditor: View {
                 Picker("封面", selection: Binding(get: { portfolio.coverID ?? "" }, set: { portfolio.coverID = $0.isEmpty ? nil : $0 })) {
                     Text("第一张").tag("")
                     ForEach(portfolio.assetIDs, id: \.self) { id in
-                        Text(model.state.assets.first { $0.id == id }?.name ?? id).tag(id)
+                        Text(model.assetByID[id]?.name ?? id).tag(id)
                     }
                 }
             }
             Section("照片顺序") {
                 ForEach(portfolio.assetIDs, id: \.self) { id in
-                    Text(model.state.assets.first { $0.id == id }?.name ?? id)
+                    Text(model.assetByID[id]?.name ?? id)
                 }
                 .onMove { from, to in portfolio.assetIDs.move(fromOffsets: from, toOffset: to) }
             }
@@ -626,60 +621,65 @@ struct TextCreationEditor: View {
     }
 }
 
+private extension Creation {
+    func displayAsset(path: String) -> LocalAsset {
+        var asset = LocalAsset(source: .owned, sourceID: path, name: title)
+        asset.id = id; asset.ownedPath = path
+        return asset
+    }
+}
+
 struct WritingView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) var dismiss
     let collectionID: String
+    var creatingArt = false
     @State private var running = false
     @State private var status = ""
+    @State private var concept = ""
+    @State private var output: Creation?
+    @State private var settings = false
+
+    private var members: [LocalAsset] {
+        let ids = model.state.portfolios.first { $0.id == collectionID }?.assetIDs ?? []
+        return ids.compactMap { model.assetByID[$0] }
+    }
 
     var body: some View {
+        let photos = members
+        let missing = photos.filter { $0.analysis == nil }.count
+        let ready = creatingArt ? model.imageModelReady : model.hasAnalysisService
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Image(systemName: "text.quote")
-                        .font(.system(size: 28, weight: .medium))
-                        .foregroundStyle(PhotoPalette.accent)
-                        .frame(width: 58, height: 58)
-                        .background(PhotoPalette.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    Text("从整个作品集生成文案")
-                        .font(.title2.weight(.semibold))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("复用照片描述；缺少描述时先补充分析。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 18) {
+                Label(creatingArt ? "为整组照片提炼一个意象" : "从整个作品集生成文案", systemImage: creatingArt ? "sparkles" : "text.quote")
+                    .font(.title3.weight(.semibold))
+                Text(creatingArt ? "使用作品集说明和已有的 \(photos.count - missing) 条照片描述。仅向生图服务发送文字，生成一张新图，可能产生费用。" : "复用已有描述，缺少描述的 \(missing) 张照片会使用压缩预览补充分析。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                TextField(creatingArt ? "想要的色调或意象（可选）" : "语气或发布场景（可选）", text: $concept, axis: .vertical)
+                    .lineLimit(2...5).padding(14).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                if ready {
+                    Button(creatingArt ? "生成一张创意图" : "生成并保存新版本") { Task { await generate() } }
+                        .buttonStyle(.borderedProminent).foregroundStyle(PhotoPalette.onAccent)
+                        .disabled(running || photos.isEmpty)
+                } else {
+                    Button(creatingArt ? "配置生图服务" : "配置多模态服务") { settings = true }.buttonStyle(.bordered)
                 }
-                .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .photoGlass(cornerRadius: 26)
-
-                if running {
-                    HStack(spacing: 12) {
-                        ProgressView()
-                        Text(status)
-                            .font(.subheadline)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
-                    .photoGlass(cornerRadius: 20)
+                if running { ProgressView() }
+                if !status.isEmpty { Text(status).font(.subheadline) }
+                if let output {
+                    if let path = output.path {
+                        AssetImage(asset: output.displayAsset(path: path), size: 1200).frame(height: 320)
+                        if let url = try? model.media.url(path) { ShareLink(item: url) { Label("分享", systemImage: "square.and.arrow.up") } }
+                    } else { Text(output.text).textSelection(.enabled) }
                 }
-
-                Button("生成并保存新版本") { Task { await generate() } }
-                    .buttonStyle(.borderedProminent).foregroundStyle(PhotoPalette.onAccent)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .disabled(running)
-            }
-            .padding(18)
-            .frame(maxWidth: 760)
-            .frame(maxWidth: .infinity)
+            }.padding(20).frame(maxWidth: 620, alignment: .leading).frame(maxWidth: .infinity)
         }
         .photoBackdrop()
-        .navigationTitle("文案")
+        .navigationTitle(creatingArt ? "创意图" : "文案")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
-        .toolbar { Button("关闭") { dismiss() } }
+        .toolbar { Button("关闭") { dismiss() }.disabled(running) }
+        .interactiveDismissDisabled(running)
+        .sheet(isPresented: $settings) { NavigationStack { SettingsView() } }
     }
 
     func generate() async {
@@ -687,12 +687,38 @@ struct WritingView: View {
         running = true
         defer { running = false }
         do {
-            let config = model.aiConfig; let key = Keychain.load(); var descriptions: [String] = []
+            let config = model.aiConfig
+            let direction = concept.trimmingCharacters(in: .whitespacesAndNewlines)
+            if creatingArt {
+                let prompt = try AlbumInspiration.prompt(portfolio: portfolio, assets: members, direction: direction)
+                status = "正在生成创意图"
+                let key = Keychain.loadImage()
+                let result = try await model.imageGeneration.generate(prompt: prompt, size: config.imageSize, config: config, key: key)
+                let path = "creations/\(UUID().uuidString).jpg"
+                let url = try model.media.url(path)
+                try await Task.detached {
+                    guard let jpeg = result.image.jpegData(compressionQuality: 0.94) else { throw PhotoError.message("无法保存创意图") }
+                    try jpeg.write(to: url, options: .atomic)
+                }.value
+                let item = Creation(collectionID: portfolio.id, kind: "art", title: "\(portfolio.name) · 创意图", text: "\(config.imageModel) · \(config.imageSize)\n\(prompt)", path: path, sourceIDs: portfolio.assetIDs)
+                do { try model.change { $0.creations.append(item) } }
+                catch { try? FileManager.default.removeItem(at: url); throw error }
+                output = item; status = "已保存到作品集创作"
+                return
+            }
+            let key = Keychain.load(); var descriptions: [String] = []
             for (i, id) in portfolio.assetIDs.enumerated() {
-                guard let asset = model.state.assets.first(where: { $0.id == id }) else { continue }
+                guard let asset = model.assetByID[id] else { continue }
                 status = "读取 \(i + 1)/\(portfolio.assetIDs.count)"
                 var analysis = asset.analysis
                 if analysis == nil {
+                    if let task = model.state.tasks.first(where: { $0.assetID == id }), task.status != .complete {
+                        if task.status == .paused || task.status == .cancelled {
+                            throw PhotoError.message("部分照片已暂停或取消分类，请先恢复分类后再生成文案。")
+                        }
+                        model.runAnalysis()
+                        throw PhotoError.message("照片正在排队分类，完成后再生成可避免重复识图。")
+                    }
                     let image = try await model.media.image(asset, maxSize: 1080, allowNetwork: model.allowCloudDownload)
                     analysis = try await model.intelligence.analyze(image, tags: model.state.tags, config: config, key: key)
                     let result = analysis
@@ -713,11 +739,13 @@ struct WritingView: View {
                 }
                 summaries = reduced
             }
-            let text = try await model.intelligence.response(prompt: "根据以下图集摘要和用户说明，写中文标题及150至300字正文，不编造人物身份与经历。说明数据：\(portfolio.description)\n摘要数据：\(summaries.joined(separator: "\n"))", images: [], config: config, key: key)
-            try model.change { $0.creations.append(Creation(collectionID: collectionID, kind: "text", title: "\(portfolio.name) · 文案", text: text, sourceIDs: portfolio.assetIDs)) }
+            let text = try await model.intelligence.response(prompt: "根据以下图集摘要和用户说明，写中文标题及150至300字正文，不编造人物身份与经历。说明数据：\(portfolio.description) \(direction)\n摘要数据：\(summaries.joined(separator: "\n"))", images: [], config: config, key: key)
+            let item = Creation(collectionID: collectionID, kind: "text", title: "\(portfolio.name) · 文案", text: text, sourceIDs: portfolio.assetIDs)
+            try model.change { $0.creations.append(item) }
+            output = item
             status = "已保存到作品集"
         } catch {
-            model.error = error.localizedDescription
+            status = error.localizedDescription
         }
     }
 }

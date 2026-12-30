@@ -19,6 +19,7 @@ struct SettingsView: View {
     @State private var backupStatus = ""
     @State private var rerun = false
     @State private var testing = false
+    @State private var imageConfigStatus = ""
     var body: some View {
         Form {
             Section("本机") {
@@ -49,9 +50,9 @@ struct SettingsView: View {
                 }
                 Button(testing ? "正在测试" : "测试连接") { Task {
                     testing = true; defer { testing = false }
-                    do { _ = try await model.intelligence.response(prompt: "只回复连接成功", images: [], config: config, key: key.isEmpty ? Keychain.load() : key); model.error = "文字连接成功；图片理解会在实际分类时验证" } catch { model.error = error.localizedDescription }
+                    do { _ = try await model.intelligence.response(prompt: "只回复连接成功", images: [], config: config, key: key.isEmpty ? Keychain.load() : key, maxTokens: 32); model.error = "文字连接成功；图片理解会在实际分类时验证" } catch { model.error = error.localizedDescription }
                 } }.disabled(testing)
-                Button("清除多模态密钥", role: .destructive) { model.perform { try Keychain.save(""); key = ""; hasChatKey = false } }
+                Button("清除多模态密钥", role: .destructive) { model.perform { try Keychain.save(""); key = ""; hasChatKey = false; model.refreshAnalysisReadiness() } }
             }
             Section("生图模型") {
                 Toggle("启用生图模型", isOn: $config.imageEnabled)
@@ -72,17 +73,18 @@ struct SettingsView: View {
                         SecureField(hasImageKey ? "输入新生图 Key（留空保留已保存密钥）" : "生图 API Key", text: $imageKey)
                         if hasImageKey { Text("已保存单独的生图密钥。").font(.caption).foregroundStyle(.secondary) }
                     }
-                    Text("开启后，帐篷模式播放时会默认调用生图模型，为每张照片生成独立的抽象图，再合成成海报。每张照片单独处理，不会拼贴；远程生图可能产生费用。")
+                    Text("抽象创意图根据作品集的整体描述生成，只发送文字提示，不上传原片。每次生成可能产生服务费用。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Button("测试生图连接") { Task {
-                        testing = true; defer { testing = false }
-                        do {
-                            let savedKey = config.imageUsesChatKey ? Keychain.load() : Keychain.loadStoredImage()
-                            let providedKey = config.imageUsesChatKey ? (key.isEmpty ? savedKey : key) : (imageKey.isEmpty ? savedKey : imageKey)
-                            let result = try await model.imageGeneration.generate(prompt: "一个抽象的渐变色场，不要文字。", reference: nil, size: config.imageSize, config: config, key: providedKey)
-                            model.error = "生图连接成功，返回 \(result.image.size.width) × \(result.image.size.height) px"
-                        } catch { model.error = error.localizedDescription }
-                    } }.disabled(testing)
+                    Button("检查生图配置") {
+                        let savedKey = config.imageUsesChatKey ? Keychain.load() : Keychain.loadStoredImage()
+                        let providedKey = config.imageUsesChatKey ? (key.isEmpty ? savedKey : key) : (imageKey.isEmpty ? savedKey : imageKey)
+                        if ImageGeneration.isConfigured(config: config, key: providedKey) {
+                            imageConfigStatus = "配置完整。实际生成会调用服务并可能产生费用。"
+                        } else {
+                            imageConfigStatus = "请检查 HTTPS 地址、模型名称和 API Key。"
+                        }
+                    }
+                    if !imageConfigStatus.isEmpty { Text(imageConfigStatus).font(.caption).foregroundStyle(.secondary) }
                     if !config.imageUsesChatKey { Button("清除生图密钥", role: .destructive) { model.perform { try Keychain.saveImage(""); imageKey = ""; hasImageKey = false } } }
                 } else {
                     Text("未开启生图模型时，海报下半区由本机依据照片自身色彩生成抽象图，不会联网。")

@@ -2,17 +2,9 @@ import Foundation
 import PhotoCore
 import UIKit
 
-/// Client for OpenAI-compatible image generation endpoints.
-///
-/// Two shapes are supported:
-/// * `images/edits` (multipart) when a reference photograph is available, so the
-///   abstract artwork stays tied to that one photograph;
-/// * `images/generations` (JSON) as the fallback for services that only expose
-///   text-to-image.
-///
-/// Either endpoint may answer with a base64 payload or with a URL; both are
-/// accepted. Every response is handled for one image only — the caller never
-/// receives a grid, so a poster can never be built from several photographs.
+/// Client for OpenAI-compatible text-to-image endpoints. Artwork is generated
+/// from the collection summary only. Original photos are never sent to this
+/// service, which keeps the abstract cover flow small and predictable.
 actor ImageGeneration {
     private let configuration: URLSessionConfiguration
     init(configuration: URLSessionConfiguration = .ephemeral) { self.configuration = configuration }
@@ -43,21 +35,19 @@ actor ImageGeneration {
     /// True when an image model and its key are both configured.
     static func isConfigured(config: AIConfiguration, key: String) -> Bool {
         guard config.imageEnabled, !config.imageModel.isEmpty, !key.isEmpty else { return false }
-        guard let base = resolvedBase(config), base.scheme == "https", base.host != nil else { return false }
+        guard let base = resolvedBase(config), base.scheme?.lowercased() == "https", base.host != nil,
+              base.user == nil, base.password == nil, base.query == nil, base.fragment == nil else { return false }
         return true
     }
 
-    /// The prompt used for the artwork band of a poster.
-    ///
-    /// It describes one photograph and asks for a single abstract image, so the
-    /// service never returns a grid or a collage of several photographs.
-    static func posterPrompt(for asset: LocalAsset) -> String {
-        let labels = asset.analysis?.labels.joined(separator: ", ") ?? ""
-        let description = asset.analysis?.description ?? ""
-        let detail = description.isEmpty ? labels : "\(description). \(labels)"
-        return "Abstract editorial artwork for the lower half of a fine-art publication cover, derived from exactly one photograph. Photographic subject: \(detail). "
-            + "Compose a single non-representational image: soft layered gradients, painterly washes and film grain in the palette of that photograph. "
-            + "No text, no letters, no numbers, no faces, no recognisable objects, no borders, no collage, no grid of images, one image only."
+    /// Turns a whole-collection summary into one memorable abstract artwork.
+    /// Keep this text-only so callers cannot accidentally upload source photos.
+    static func portfolioPrompt(concept: String, description: String, tags: [String]) -> String {
+        let details = [concept, description, tags.joined(separator: "、")]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "。")
+        return "为一组旅行照片创作一张具有记忆点的抽象视觉作品。图集核心：\(details)。用色彩、形状、肌理和象征元素提炼整体情绪与主题。画面必须是一张完整的单幅抽象图，不重现或拼贴任何原始照片，不出现人物、可辨认的物体、文字、字母、数字、边框、宫格或多联画。"
     }
 
     static func resolvedBase(_ config: AIConfiguration) -> URL? {
@@ -65,27 +55,11 @@ actor ImageGeneration {
         return raw.isEmpty ? nil : URL(string: raw)
     }
 
-    /// Generates one abstract artwork, optionally derived from a reference photo.
-    func generate(prompt: String, reference: UIImage?, size: String, config: AIConfiguration, key: String) async throws -> Result {
+    /// Generates one abstract artwork from text only.
+    func generate(prompt: String, size: String, config: AIConfiguration, key: String) async throws -> Result {
         guard Self.isConfigured(config: config, key: key) else { throw Failure.notConfigured }
         guard let base = Self.resolvedBase(config) else { throw Failure.notConfigured }
         let endpoint = base.appendingPathComponent("images/generations")
-
-        if let reference {
-            let editEndpoint = base.appendingPathComponent("images/edits")
-            do {
-                return try await edit(reference: reference, prompt: prompt, size: size, endpoint: editEndpoint, config: config, key: key)
-            } catch let failure as Failure {
-                switch failure {
-                case .unsupported:
-                    break // The service has no edit endpoint; fall back to text-to-image.
-                case .server(let code, _) where code == 404 || code == 405 || code == 501:
-                    break
-                default:
-                    throw failure
-                }
-            }
-        }
         return try await create(prompt: prompt, size: size, endpoint: endpoint, config: config, key: key)
     }
 
@@ -107,26 +81,6 @@ actor ImageGeneration {
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, _) = try await perform(request)
         let payload = try Self.decode(data)
-        let image = try await Self.image(from: payload, session: session)
-        return Result(image: image, endpoint: endpoint.absoluteString)
-    }
-
-    private func edit(reference: UIImage, prompt: String, size: String, endpoint: URL, config: AIConfiguration, key: String) async throws -> Result {
-        guard let data = reference.jpegData(compressionQuality: 0.92) else { throw Failure.unsupported("参考图编码失败") }
-        let boundary = "poster-\(UUID().uuidString)"
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 180
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        request.httpBody = multipart(boundary: boundary, fields: [
-            "model": config.imageModel,
-            "prompt": prompt,
-            "size": size,
-            "n": "1",
-        ], fileField: "image", fileName: "reference.jpg", fileData: data)
-        let (body, _) = try await perform(request)
-        let payload = try Self.decode(body)
         let image = try await Self.image(from: payload, session: session)
         return Result(image: image, endpoint: endpoint.absoluteString)
     }
@@ -173,20 +127,24 @@ actor ImageGeneration {
         throw Failure.unsupported("返回内容缺少图片")
     }
 
-    func multipart(boundary: String, fields: [String: String], fileField: String, fileName: String, fileData: Data) -> Data {
-        var body = Data()
-        let newline = "\r\n"
-        for (name, value) in fields {
-            body.append("--\(boundary)\(newline)".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"\(name)\"\(newline)\(newline)".data(using: .utf8)!)
-            body.append("\(value)\(newline)".data(using: .utf8)!)
+}
+
+
+/// Aggregate the whole album locally. Keep the request bounded, even for large
+/// collections, by combining tag frequencies with evenly spaced observations.
+enum AlbumInspiration {
+    static func prompt(portfolio: Portfolio, assets: [LocalAsset], direction: String) throws -> String {
+        let analyses = assets.compactMap(\.analysis)
+        let details = [portfolio.description, portfolio.poem, direction]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !analyses.isEmpty || !details.isEmpty else { throw PhotoError.message("暂无照片描述，请填写一个意象或先完成分类") }
+        let counts = Dictionary(analyses.flatMap(\.labels).map { ($0, 1) }, uniquingKeysWith: +)
+        let tags = counts.keys.sorted { counts[$0] == counts[$1] ? $0 < $1 : counts[$0]! > counts[$1]! }
+        let n = min(12, analyses.count)
+        let excerpts = (0..<n).map { index in
+            String(analyses[index * (analyses.count - 1) / max(1, n - 1)].description.prefix(90))
         }
-        body.append("--\(boundary)\(newline)".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"\(fileField)\"; filename=\"\(fileName)\"\(newline)".data(using: .utf8)!)
-        body.append("Content-Type: image/jpeg\(newline)\(newline)".data(using: .utf8)!)
-        body.append(fileData)
-        body.append(newline.data(using: .utf8)!)
-        body.append("--\(boundary)--\(newline)".data(using: .utf8)!)
-        return body
+        return ImageGeneration.portfolioPrompt(concept: details.map { String($0.prefix(240)) }.joined(separator: "，"),
+            description: excerpts.joined(separator: "，"), tags: tags.prefix(15).map { String($0.prefix(30)) })
     }
 }
