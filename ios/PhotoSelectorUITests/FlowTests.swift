@@ -224,6 +224,12 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(strip.waitForExistence(timeout: 4))
         let canvas = app.otherElements["immersive-canvas"]
         XCTAssertFalse(canvas.frame.intersects(strip.frame))
+        for name in ["关闭", "撤销", "分享", "查看原图"] {
+            let action = app.buttons[name].firstMatch
+            XCTAssertTrue(action.isHittable, name)
+            XCTAssertFalse(canvas.frame.intersects(action.frame), name)
+        }
+        screenshot("半展开选片侧栏")
         app.buttons["切换到测试照片1.jpg"].tap()
         XCTAssertEqual(app.staticTexts["current-photo"].label, "测试照片1.jpg")
         app.buttons["保留"].tap()

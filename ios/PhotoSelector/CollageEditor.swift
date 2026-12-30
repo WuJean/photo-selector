@@ -41,6 +41,7 @@ extension UIColor {
 }
 
 struct CollageEditor: View {
+    @Environment(\.photoToolbarEdge) private var toolbarEdge
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     let collectionID: String
@@ -141,7 +142,7 @@ struct CollageEditor: View {
                     HStack(spacing: 6) {
                         canvas
                         ScrollView { editorControls }.frame(width: geometry.size.width * 0.46)
-                        actionRail
+                        if toolbarEdge == nil { actionRail }
                     }.padding(6)
                 } else { portraitLayout(size: geometry.size) }
             }
@@ -151,7 +152,22 @@ struct CollageEditor: View {
         .photoStudioChrome()
         .navigationTitle("拼图")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .principal) { Text("拼图").font(.headline) } }
+        .toolbar {
+            if toolbarEdge != nil {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭", systemImage: "xmark") { persist(); dismiss() }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button("撤销", systemImage: "arrow.uturn.backward") { undo() }.disabled(undoStack.isEmpty)
+                    Button("分享", systemImage: "square.and.arrow.up") { Task { await prepareShare() } }
+                        .disabled(exportUnavailable)
+                    Button("保存", systemImage: "square.and.arrow.down") { Task { await save() } }
+                        .disabled(exportUnavailable)
+                }
+            } else {
+                ToolbarItem(placement: .principal) { Text("拼图").font(.headline) }
+            }
+        }
         .onAppear {
             if let existing = model.state.drafts.first(where: { $0.collectionID == collectionID }) { draft = existing }
             requirements = draft.requirements ?? Array(repeating: CollageSlot(), count: draft.cells.count)
@@ -204,7 +220,7 @@ struct CollageEditor: View {
         } secondary: {
             HStack(spacing: 6) {
                 ScrollView { editorControls }
-                actionRail
+                if toolbarEdge == nil { actionRail }
             }
             .padding(6)
             .accessibilityElement(children: .contain)
@@ -216,7 +232,7 @@ struct CollageEditor: View {
         VStack(spacing: 10) {
             HStack(spacing: 6) {
                 canvas.frame(maxWidth: .infinity, maxHeight: .infinity)
-                actionRail
+                if toolbarEdge == nil { actionRail }
             }
             .padding(8)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
@@ -257,12 +273,16 @@ struct CollageEditor: View {
         }
     }
 
+    private var exportUnavailable: Bool {
+        saving || sharing || draft.cells.contains { $0.assetID == nil }
+    }
+
     private var actionRail: some View {
         VStack(spacing: 10) {
             railButton("关闭", symbol: "xmark", disabled: false) { persist(); dismiss() }
             railButton("撤销", symbol: "arrow.uturn.backward", disabled: undoStack.isEmpty) { undo() }
-            railButton(sharing ? "准备分享" : "分享", symbol: "square.and.arrow.up", disabled: draft.cells.contains { $0.assetID == nil } || sharing || saving) { Task { await prepareShare() } }
-            railButton(saving ? "保存中" : "保存", symbol: "square.and.arrow.down", disabled: saving || draft.cells.contains { $0.assetID == nil }) { Task { await save() } }
+            railButton(sharing ? "准备分享" : "分享", symbol: "square.and.arrow.up", disabled: exportUnavailable) { Task { await prepareShare() } }
+            railButton(saving ? "保存中" : "保存", symbol: "square.and.arrow.down", disabled: exportUnavailable) { Task { await save() } }
         }
         .padding(9)
         .background(.ultraThinMaterial, in: Capsule())

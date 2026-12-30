@@ -52,6 +52,16 @@ enum PhotoPalette {
     }
 }
 
+extension EnvironmentValues {
+    /// The system can move its bar to either edge, or take it away on rotation.
+    var photoToolbarEdge: HorizontalEdge? {
+        #if compiler(>=6.4)
+        if #available(iOS 27.1, *) { return toolbarVerticalEdge }
+        #endif
+        return nil
+    }
+}
+
 extension View {
     @ViewBuilder func photoStudioChrome() -> some View {
         #if compiler(>=6.4)

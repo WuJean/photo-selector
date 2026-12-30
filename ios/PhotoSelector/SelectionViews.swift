@@ -751,6 +751,7 @@ struct DecisionButtons: View {
     }
 }
 private struct ImmersiveControlLayer: View {
+    @Environment(\.photoToolbarEdge) private var toolbarEdge
     let position: String
     let photoName: String
     let analysis: String
@@ -785,14 +786,13 @@ private struct ImmersiveControlLayer: View {
                     .overlay {
                         if proxy.duoPanes != nil, !finished {
                             previewStrip(in: region.size)
-                                .padding(.leading, 72)
+                                .padding(.leading, toolbarEdge == nil ? 72 : 12)
                                 .padding(.trailing, 12)
                                 .padding(.bottom, region.height > 350 ? 48 : 26)
                         }
                     }
                     .overlay(alignment: .leading) {
-                        sideRail
-                            .padding(.leading, 10)
+                        if toolbarEdge == nil { sideRail.padding(.leading, 10) }
                     }
                     .overlay(alignment: .bottom) {
                         if finished || round != nil || !analysis.isEmpty {
@@ -832,6 +832,20 @@ private struct ImmersiveControlLayer: View {
                     .position(x: region.midX, y: region.midY)
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
+        }
+        .toolbar {
+            if toolbarEdge != nil {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭", systemImage: "xmark", action: onClose)
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if round != nil {
+                        Button("撤销", systemImage: "arrow.uturn.backward", action: onUndo)
+                    }
+                    Button(original ? "使用预览" : "查看原图", systemImage: original ? "photo" : "viewfinder", action: onToggleOriginal)
+                    Button("分享", systemImage: "square.and.arrow.up", action: onShare)
+                }
+            }
         }
     }
 
@@ -985,7 +999,19 @@ struct ImmersiveView: View {
         return SelectionPresentation.comparisonWindow(members.count > 1 ? members : ids, currentID: id)
             .compactMap { model.assetByID[$0] }
     }
+    @Environment(\.photoToolbarEdge) private var toolbarEdge
     var body: some View {
+        NavigationStack {
+            workspace
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbarVisibility(toolbarEdge == nil ? .hidden : .visible, for: .navigationBar)
+                .toolbarBackground(.hidden, for: .navigationBar)
+        }
+        .preferredColorScheme(.dark)
+        .photoStudioChrome()
+    }
+
+    private var workspace: some View {
         DuoLayout(hinge: model.hinge, style: .immersive) {
             ImmersiveControlLayer(
                 position: "\(min(index + 1, ids.count))/\(ids.count)",
