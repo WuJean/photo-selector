@@ -140,7 +140,7 @@ final class FlowTests: XCTestCase {
         app.buttons["作品集"].tap()
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟旅行")).firstMatch.tap()
         app.buttons["智能拼图"].tap()
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "随机")).firstMatch.tap()
+        applyRandomCombination()
         for degrees in [180, 100, 0] {
             pose(hinge, CGFloat(degrees), "拼图-\(degrees)")
             for label in ["关闭", "保存", "撤销", "分享"] {
@@ -357,15 +357,45 @@ final class FlowTests: XCTestCase {
         let grid = app.buttons["layout-grid"]
         XCTAssertTrue(grid.waitForExistence(timeout: 4))
         grid.tap()
-        let random = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "随机")).firstMatch
-        XCTAssertTrue(random.waitForExistence(timeout: 4))
-        random.tap()
+        applyRandomCombination()
         let fourth = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "第 4 格")).firstMatch
         XCTAssertTrue(fourth.waitForExistence(timeout: 4))
         app.buttons["关闭"].firstMatch.tap()
         app.buttons["智能拼图"].tap()
         XCTAssertTrue(fourth.waitForExistence(timeout: 4))
         XCTAssertTrue(app.buttons["保存"].isEnabled)
+    }
+
+    private func applyRandomCombination() {
+        let random = app.buttons["collage-random"].firstMatch
+        XCTAssertTrue(random.waitForExistence(timeout: 5))
+        random.tap()
+        let apply = app.buttons["collage-random-apply"]
+        XCTAssertTrue(apply.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["collage-reshuffle"].isHittable)
+        screenshot("随机组合预览")
+        apply.tap()
+    }
+
+    func testCollagePanelsStayOffCanvasUntilRequested() {
+        app.buttons["作品集"].tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "模拟旅行")).firstMatch.tap()
+        app.buttons["智能拼图"].tap()
+        let pairing = app.buttons["collage-ai-pairing"]
+        XCTAssertTrue(pairing.waitForExistence(timeout: 6))
+        XCTAssertFalse(app.buttons["collage-ai-pairing-apply"].exists)
+        pairing.tap()
+        XCTAssertTrue(app.buttons["collage-ai-pairing-apply"].waitForExistence(timeout: 5))
+        app.buttons["取消"].firstMatch.tap()
+        app.buttons["collage-settings"].tap()
+        XCTAssertTrue(app.navigationBars["拼图设置"].waitForExistence(timeout: 5))
+        app.buttons["完成"].firstMatch.tap()
+        app.buttons["collage-random"].tap()
+        XCTAssertTrue(app.buttons["collage-reshuffle"].waitForExistence(timeout: 5))
+        app.buttons["collage-reshuffle"].tap()
+        XCTAssertTrue(waitHittable(app.buttons["collage-random-apply"]))
+        app.buttons["取消"].firstMatch.tap()
+        XCTAssertFalse(app.buttons["保存"].isEnabled, "取消预览不能改变画布")
     }
 
     func testCollageAndSettings() {
@@ -380,7 +410,10 @@ final class FlowTests: XCTestCase {
             XCTAssertTrue(tools.exists)
             XCTAssertFalse(workspace.frame.intersects(tools.frame))
         }
-        randomize.tap()
+        XCTAssertFalse(app.buttons["collage-random-apply"].exists)
+        XCTAssertFalse(app.buttons["collage-ai-pairing-apply"].exists)
+        screenshot("拼图全画布")
+        applyRandomCombination()
         XCTAssertTrue(app.staticTexts["已按当前范围随机组合"].waitForExistence(timeout: 5), "随机组合应当填入当前作品集范围内的照片")
         let save = app.buttons["保存"]
         XCTAssertTrue(save.waitForExistence(timeout: 5), "填入照片后应当可以保存拼图")

@@ -52,6 +52,13 @@ struct CollageEditor: View {
     @State private var showTags = false
     @State private var showReplace = false
     @State private var showTemplates = false
+    private struct RandomOption: Identifiable {
+        let id = UUID()
+        var preview: CollageDraft?
+        var error: String?
+    }
+    @State private var randomOption: RandomOption?
+    @State private var showAIPairing = false
     private enum FollowUp { case templates, replacement, saveTemplate }
     @State private var followUp: FollowUp?
     @State private var showSettings = false
@@ -137,12 +144,20 @@ struct CollageEditor: View {
     var body: some View {
         GeometryReader { geometry in
             Group {
-                if geometry.duoPanes != nil || (geometry.offersTwoColumns && geometry.size.height >= 465) { landscapeLayout(size: geometry.size) }
-                else if geometry.size.width > geometry.size.height {
+                if let panes = geometry.duoPanes {
+                    foldedLayout(sideBySide: panes.sideBySide)
+                }
+                else if geometry.offersTwoColumns || geometry.size.width > geometry.size.height {
                     HStack(spacing: 6) {
+                        if toolbarEdge == nil {
+                            VStack(spacing: 6) { utilityActions }
+                                .padding(6).photoGlass(cornerRadius: 26)
+                        }
                         canvas
-                        ScrollView { editorControls }.frame(width: geometry.size.width * 0.46)
-                        if toolbarEdge == nil { actionRail }
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("collage-workspace-canvas")
+                        actionRail(isHorizontal: false)
+                            .accessibilityIdentifier("collage-workspace-tools")
                     }.padding(6)
                 } else { portraitLayout(size: geometry.size) }
             }
@@ -150,8 +165,8 @@ struct CollageEditor: View {
             .photoBackdrop()
         }
         .photoStudioChrome()
-        .navigationTitle("拼图")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarVisibility(toolbarEdge == nil ? .hidden : .visible, for: .navigationBar)
         .toolbar {
             if toolbarEdge != nil {
                 ToolbarItem(placement: .topBarLeading) {
@@ -164,8 +179,6 @@ struct CollageEditor: View {
                     Button("保存", systemImage: "square.and.arrow.down") { Task { await save() } }
                         .disabled(exportUnavailable)
                 }
-            } else {
-                ToolbarItem(placement: .principal) { Text("拼图").font(.headline) }
             }
         }
         .onAppear {
@@ -193,6 +206,8 @@ struct CollageEditor: View {
         .sheet(isPresented: $showTemplates, onDismiss: {
             if followUp == .saveTemplate { followUp = nil; requestTemplateName() }
         }) { templatePicker }
+        .sheet(item: $randomOption) { option in randomPanel(option) }
+        .sheet(isPresented: $showAIPairing) { aiPairingPanel }
         .sheet(isPresented: $showSettings, onDismiss: {
             if followUp == .templates { showTemplates = true }
             if followUp == .replacement { showReplace = true }
@@ -211,8 +226,8 @@ struct CollageEditor: View {
         }
     }
 
-    @ViewBuilder private func landscapeLayout(size: CGSize) -> some View {
-        DuoWorkspace(panelWidth: min(410, max(290, size.width * 0.42))) {
+    @ViewBuilder private func foldedLayout(sideBySide: Bool) -> some View {
+        DuoWorkspace {
             canvas
                 .padding(8)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
@@ -220,11 +235,10 @@ struct CollageEditor: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("collage-workspace-canvas")
         } secondary: {
-            HStack(spacing: 6) {
-                ScrollView { editorControls }
-                if toolbarEdge == nil { actionRail }
-            }
-            .padding(6)
+            VStack(spacing: 8) {
+                actionRail(isHorizontal: !sideBySide)
+                if toolbarEdge == nil { HStack { utilityActions } }
+            }.padding(6)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("collage-workspace-tools")
         }
@@ -234,7 +248,6 @@ struct CollageEditor: View {
         VStack(spacing: 10) {
             HStack(spacing: 6) {
                 canvas.frame(maxWidth: .infinity, maxHeight: .infinity)
-                if toolbarEdge == nil { actionRail }
             }
             .padding(8)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
@@ -257,20 +270,9 @@ struct CollageEditor: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            HStack(spacing: 7) {
-                ForEach(draft.cells.indices, id: \.self) { index in
-                    Button { activeCell = index } label: {
-                        HStack(spacing: 5) {
-                            Circle().fill(draft.cells[index].assetID == nil ? Color.secondary.opacity(0.5) : PhotoPalette.accent).frame(width: 6, height: 6)
-                            Text("\(index + 1)").font(.caption.weight(.semibold))
-                            if draft.cells[index].locked { Image(systemName: "lock.fill").font(.system(size: 9)) }
-                        }
-                        .padding(.horizontal, 11).padding(.vertical, 8)
-                        .background(activeCell == index ? PhotoPalette.accent.opacity(0.18) : Color.primary.opacity(0.06), in: Capsule())
-                    }.buttonStyle(.plain).accessibilityLabel("选择第 \(index + 1) 格")
-                }
-                Spacer(minLength: 0)
-                Text(status).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+            if !status.isEmpty {
+                Text(status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    .multilineTextAlignment(.center)
             }
         }
     }
@@ -279,17 +281,49 @@ struct CollageEditor: View {
         saving || sharing || draft.cells.contains { $0.assetID == nil }
     }
 
-    private var actionRail: some View {
-        VStack(spacing: 10) {
-            railButton("关闭", symbol: "xmark", disabled: false) { persist(); dismiss() }
-            railButton("撤销", symbol: "arrow.uturn.backward", disabled: undoStack.isEmpty) { undo() }
-            railButton(sharing ? "准备分享" : "分享", symbol: "square.and.arrow.up", disabled: exportUnavailable) { Task { await prepareShare() } }
-            railButton(saving ? "保存中" : "保存", symbol: "square.and.arrow.down", disabled: exportUnavailable) { Task { await save() } }
+    @ViewBuilder private func actionRail(isHorizontal: Bool) -> some View {
+        Group {
+            if isHorizontal {
+                HStack(spacing: 4) { railActions }
+            } else {
+                VStack(spacing: 4) { railActions }
+            }
         }
-        .padding(9)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.7))
-        .shadow(color: .black.opacity(0.15), radius: 12, y: 5)
+        .padding(5)
+        .photoGlass(cornerRadius: 26)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("collage-action-rail")
+    }
+
+    @ViewBuilder private var railActions: some View {
+        railItem("模板", symbol: "square.grid.2x2", identifier: "collage-templates") { showTemplates = true }
+        railItem("随机", symbol: "shuffle", identifier: "collage-random", action: openRandomPanel)
+        railItem("AI 搭配", symbol: "sparkles", identifier: "collage-ai-pairing") { showAIPairing = true }
+        railItem("替换", symbol: "arrow.triangle.2.circlepath", identifier: "collage-replace") { showReplace = true }
+        railItem("设置", symbol: "slider.horizontal.3", identifier: "collage-settings") { showSettings = true }
+    }
+
+    @ViewBuilder private var utilityActions: some View {
+        railButton("关闭", symbol: "xmark", disabled: false) { persist(); dismiss() }
+        railButton("撤销", symbol: "arrow.uturn.backward", disabled: undoStack.isEmpty) { undo() }
+        railButton(sharing ? "准备分享" : "分享", symbol: "square.and.arrow.up", disabled: exportUnavailable) { Task { await prepareShare() } }
+        railButton(saving ? "保存中" : "保存", symbol: "square.and.arrow.down", disabled: exportUnavailable) { Task { await save() } }
+    }
+
+    private func railItem(_ title: String, symbol: String, identifier: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: symbol).font(.system(size: 16, weight: .semibold))
+                Text(title).font(.system(size: 10, weight: .medium)).lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .frame(width: 58, height: 49)
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(title == "AI 搭配" ? PhotoPalette.accent : Color.primary)
+        .disabled((title == "AI 搭配" && saving) || (title == "替换" && draft.cells.isEmpty))
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(identifier)
     }
 
     private func railButton(_ title: String, symbol: String, disabled: Bool, action: @escaping () -> Void) -> some View {
@@ -304,22 +338,45 @@ struct CollageEditor: View {
     }
 
     private var portraitDock: some View {
-        HStack(spacing: 4) {
-            Button { showTemplates = true } label: { dockItem("模板", symbol: "square.grid.2x2") }
-                .buttonStyle(.plain).accessibilityIdentifier("collage-templates")
-            dockButton("随机", symbol: "shuffle", action: randomize)
-            dockButton("AI 搭配", symbol: "sparkles", action: { Task { await recommend() } })
-            dockButton("替换", symbol: "arrow.triangle.2.circlepath", action: { showReplace = true })
-            dockButton("更多", symbol: "slider.horizontal.3", action: { showSettings = true })
+        VStack(spacing: 3) {
+            HStack(spacing: 4) {
+                dockButton("模板", symbol: "square.grid.2x2", identifier: "collage-templates") { showTemplates = true }
+                dockButton("随机", symbol: "shuffle", identifier: "collage-random", action: openRandomPanel)
+                dockButton("AI 搭配", symbol: "sparkles", identifier: "collage-ai-pairing") { showAIPairing = true }
+                dockButton("替换", symbol: "arrow.triangle.2.circlepath", identifier: "collage-replace") { showReplace = true }
+                dockButton("设置", symbol: "slider.horizontal.3", identifier: "collage-settings") { showSettings = true }
+            }
+            if toolbarEdge == nil {
+                HStack(spacing: 4) {
+                    compactUtilityButton("关闭", symbol: "xmark") { persist(); dismiss() }
+                    compactUtilityButton("撤销", symbol: "arrow.uturn.backward", disabled: undoStack.isEmpty) { undo() }
+                    compactUtilityButton(sharing ? "准备分享" : "分享", symbol: "square.and.arrow.up", disabled: exportUnavailable) { Task { await prepareShare() } }
+                    compactUtilityButton(saving ? "保存中" : "保存", symbol: "square.and.arrow.down", disabled: exportUnavailable) { Task { await save() } }
+                }
+            }
         }
         .padding(6)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
-    private func dockButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+    private func dockButton(_ title: String, symbol: String, identifier: String, action: @escaping () -> Void) -> some View {
         Button(action: action) { dockItem(title, symbol: symbol) }
             .buttonStyle(.plain)
             .disabled((title == "AI 搭配" && saving) || (title == "替换" && draft.cells.isEmpty))
+            .accessibilityLabel(title)
+            .accessibilityIdentifier(identifier)
+    }
+
+    private func compactUtilityButton(_ title: String, symbol: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 15, weight: .semibold))
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(disabled ? Color.secondary : Color.primary)
+        .disabled(disabled)
+        .accessibilityLabel(title)
     }
 
     private func dockItem(_ title: String, symbol: String) -> some View {
@@ -328,40 +385,17 @@ struct CollageEditor: View {
             Text(title).font(.system(size: 10, weight: .medium)).lineLimit(1)
         }
         .foregroundStyle(title == "AI 搭配" ? PhotoPalette.accent : Color.primary)
-        .frame(maxWidth: .infinity, minHeight: 48)
+        .frame(maxWidth: .infinity, minHeight: 52)
         .contentShape(Rectangle())
-    }
-
-    @ViewBuilder private var arrangementActions: some View {
-        Button(action: randomize) {
-            Label("随机组合", systemImage: "shuffle").fixedSize(horizontal: true, vertical: false)
-                .frame(maxWidth: .infinity, minHeight: 44)
-        }
-        .buttonStyle(.borderedProminent).tint(PhotoPalette.accent).foregroundStyle(PhotoPalette.onAccent)
-        Button { Task { await recommend() } } label: {
-            Label("AI 搭配", systemImage: "sparkles").fixedSize(horizontal: true, vertical: false)
-                .frame(maxWidth: .infinity, minHeight: 44)
-        }
-        .buttonStyle(.bordered).disabled(saving)
     }
 
     private var editorControls: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("拼图设置").font(.title3.weight(.semibold))
+                Text("布局与画面").font(.title3.weight(.semibold))
                 Spacer()
                 Text("\(candidates.count) 张可选").font(.caption).foregroundStyle(.secondary)
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { arrangementActions }
-                VStack(spacing: 8) { arrangementActions }
-            }
-            Button { if showSettings { followUp = .templates; showSettings = false } else { showTemplates = true } } label: {
-                Label("浏览模板", systemImage: "square.grid.2x2")
-                    .frame(maxWidth: .infinity, minHeight: 43)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
-            }
-            .buttonStyle(.plain).accessibilityIdentifier("collage-templates")
             Picker("布局", selection: Binding(get: { draft.layout }, set: setLayout)) {
                 Text("三张横图").tag("rows"); Text("三张竖图").tag("columns"); Text("一大两小").tag("hero"); Text("四宫格").tag("grid")
             }.pickerStyle(.menu)
@@ -472,7 +506,9 @@ struct CollageEditor: View {
                         }
                         .accessibilityIdentifier("collage-swap-cell")
                     }
-                    Button("替换照片") { if showSettings { followUp = .replacement; showSettings = false } else { showReplace = true } }.buttonStyle(.bordered).controlSize(.small)
+                    Button("替换照片") { followUp = .replacement; showSettings = false }
+                        .buttonStyle(.bordered).controlSize(.small)
+                        .accessibilityIdentifier("collage-replace-photo")
                 }
                 Picker("主体", selection: Binding(get: { requirements[activeCell].subject }, set: { updateRequirement(subject: $0) })) {
                     Text("不限主体").tag("")
@@ -554,6 +590,94 @@ struct CollageEditor: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showSettings = false } } }
         }
+        .accessibilityIdentifier("collage-settings-panel")
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func randomPanel(_ option: RandomOption) -> some View {
+        NavigationStack {
+            Group {
+                if let preview = option.preview {
+                    CollageInteractiveCanvas(draft: .constant(preview), activeCell: .constant(-1),
+                        assets: preview.cells.compactMap { $0.assetID.flatMap { model.assetByID[$0] } },
+                        onEditStarted: {}, onEmptyCell: { _ in })
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                } else {
+                    ContentUnavailableView("暂时无法组合", systemImage: "shuffle",
+                                           description: Text(option.error ?? "请调整筛选条件"))
+                }
+            }
+            .padding(12)
+            .safeAreaInset(edge: .bottom) {
+                if let preview = option.preview {
+                    HStack(spacing: 10) {
+                        Button { openRandomPanel() } label: {
+                            Label("换一组", systemImage: "shuffle").frame(minHeight: 38)
+                        }.buttonStyle(.bordered).accessibilityIdentifier("collage-reshuffle")
+                        Button { applyRandomPreview(preview.cells) } label: {
+                            Text("应用随机组合").fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 38)
+                        }.buttonStyle(.borderedProminent).foregroundStyle(PhotoPalette.onAccent)
+                        .accessibilityIdentifier("collage-random-apply")
+                    }.padding(.horizontal, 16).padding(.bottom, 8)
+                }
+            }
+            .navigationTitle("随机组合")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { randomOption = nil } } }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var aiPairingPanel: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 12) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(PhotoPalette.accent)
+                        .frame(width: 42, height: 42)
+                        .background(PhotoPalette.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("AI 搭配").font(.headline)
+                        Text("根据照片内容、色彩和构图为每格推荐照片").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                HStack(spacing: 10) {
+                    Label("\(candidates.count) 张候选", systemImage: "photo.stack")
+                    Spacer()
+                    Label(scopeAllFinalists ? "全部精筛" : "本作品集", systemImage: "line.3.horizontal.decrease")
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(12)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                if !model.hasAnalysisService {
+                    Label("请先在设置中配置多模态服务。", systemImage: "info.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Button {
+                    showAIPairing = false
+                    Task { await recommend() }
+                } label: {
+                    Label(saving ? "正在搭配…" : "开始 AI 搭配", systemImage: "sparkles")
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(PhotoPalette.accent)
+                .foregroundStyle(PhotoPalette.onAccent)
+                .disabled(saving || !model.hasAnalysisService || candidates.isEmpty)
+                .accessibilityIdentifier("collage-ai-pairing-apply")
+                }
+                .padding(18)
+            }
+            .navigationTitle("AI 搭配")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { showAIPairing = false } } }
+        }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
@@ -630,12 +754,22 @@ struct CollageEditor: View {
         activeCell = 0
     }
 
-    private func randomize() {
+    private func openRandomPanel() {
         do {
-            let next = try PhotoSearch.randomCombination(candidates: candidates, requirements: requirements, cells: draft.cells)
-            rememberUndo(); draft.cells = next
-            status = "已按当前范围随机组合"
-        } catch { status = error.localizedDescription }
+            var preview = draft
+            preview.cells = try PhotoSearch.randomCombination(candidates: candidates, requirements: requirements, cells: draft.cells)
+            randomOption = RandomOption(preview: preview)
+        } catch {
+            randomOption = RandomOption(error: error.localizedDescription)
+        }
+    }
+
+    private func applyRandomPreview(_ cells: [CollageCell]) {
+        guard cells.count == draft.cells.count else { return }
+        rememberUndo()
+        draft.cells = cells
+        status = "已按当前范围随机组合"
+        randomOption = nil
     }
 
     private func replaceActiveCell(with asset: LocalAsset) {
